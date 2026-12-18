@@ -1,0 +1,2 @@
+#include <winres.h>
+// empty — DLL not embedded; UI is native Win32

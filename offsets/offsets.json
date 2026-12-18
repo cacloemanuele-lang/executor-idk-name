@@ -1,0 +1,18 @@
+{
+  "version": "UPDATE_ME_version-xxxxxxxxxxxx",
+  "timestamp": "2026-12-18T19:00:00Z",
+  "FakeDataModel": "0x0",
+  "DataModel": "0x1f8",
+  "ScriptContext": "0x0",
+  "LuaState": "0x0",
+  "Print": "0x0",
+  "LuauLoadSig": "",
+  "LuaPcallSig": "",
+  "TaskDeferSig": "",
+  "notes": {
+    "how": "Fill from live dump of RobloxPlayerBeta.exe for YOUR version folder name",
+    "sUNC": "Environment functions live in executor/sunc_env.lua — score needs working luau_load + pcall first",
+    "FakeDataModel": "RVA from module base",
+    "LuauLoadSig": "IDA/Ghidra or live pattern for luau_load / lua_load"
+  }
+}

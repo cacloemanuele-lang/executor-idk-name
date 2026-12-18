@@ -35,6 +35,12 @@ static HWND g_btnNavEditor = nullptr;
 static HWND g_btnNavConsole = nullptr;
 static HWND g_btnNavTheme = nullptr;
 static HWND g_lblFolder = nullptr;
+static HWND g_lblThemeTitle = nullptr;
+static HWND g_lblThemeDesc = nullptr;
+static HWND g_btnThemeNight = nullptr;
+static HWND g_btnThemeViolet = nullptr;
+static HWND g_btnThemeOcean = nullptr;
+static HWND g_lblThemeHint = nullptr;
 static HFONT g_font = nullptr;
 static HFONT g_fontBold = nullptr;
 static HFONT g_fontMono = nullptr;
@@ -50,6 +56,7 @@ static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
 static int g_view = 0; // 0 editor, 1 console, 2 theme
 static int g_pillOk = 0;
+static int g_theme = 0; // 0 night, 1 violet, 2 ocean
 
 /* Palette — match trackerexecutor.netlify.app */
 static const COLORREF C_BG     = RGB(10, 8, 16);
@@ -60,8 +67,8 @@ static const COLORREF C_BTN    = RGB(26, 22, 40);
 static const COLORREF C_BORDER = RGB(42, 36, 60);
 static const COLORREF C_TEXT   = RGB(243, 239, 255);
 static const COLORREF C_MUTED  = RGB(139, 130, 163);
-static const COLORREF C_ACCENT = RGB(167, 139, 250);
-static const COLORREF C_ACC2   = RGB(196, 181, 253);
+static COLORREF C_ACCENT = RGB(167, 139, 250);
+static COLORREF C_ACC2   = RGB(196, 181, 253);
 static const COLORREF C_OK     = RGB(74, 222, 128);
 static const COLORREF C_ONACC  = RGB(10, 8, 18);
 
@@ -70,6 +77,9 @@ static const COLORREF C_ONACC  = RGB(10, 8, 18);
 #define ID_NAV_EDITOR 1101
 #define ID_NAV_CONSOLE 1102
 #define ID_NAV_THEME 1103
+#define ID_THEME_NIGHT 1201
+#define ID_THEME_VIOLET 1202
+#define ID_THEME_OCEAN 1203
 #define WM_LOG (WM_APP + 21)
 #define WM_STATUS (WM_APP + 22)
 #define WM_DONE (WM_APP + 20)
@@ -529,14 +539,44 @@ static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
     DeleteObject(pen);
 }
 
-static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool navActive) {
+static void ApplyTheme(int t) {
+    g_theme = t;
+    if (t == 1) { // violet
+        C_ACCENT = RGB(232, 121, 249);
+        C_ACC2   = RGB(240, 171, 252);
+    } else if (t == 2) { // ocean
+        C_ACCENT = RGB(56, 189, 248);
+        C_ACC2   = RGB(125, 211, 252);
+    } else { // night
+        C_ACCENT = RGB(167, 139, 250);
+        C_ACC2   = RGB(196, 181, 253);
+    }
+    if (g_brAccent) { DeleteObject(g_brAccent); g_brAccent = CreateSolidBrush(C_ACCENT); }
+    if (g_hwnd) {
+        InvalidateRect(g_hwnd, nullptr, TRUE);
+        if (g_btnAttach) InvalidateRect(g_btnAttach, nullptr, TRUE);
+        if (g_btnExec) InvalidateRect(g_btnExec, nullptr, TRUE);
+        if (g_btnNavEditor) InvalidateRect(g_btnNavEditor, nullptr, TRUE);
+        if (g_btnNavConsole) InvalidateRect(g_btnNavConsole, nullptr, TRUE);
+        if (g_btnNavTheme) InvalidateRect(g_btnNavTheme, nullptr, TRUE);
+        if (g_btnThemeNight) InvalidateRect(g_btnThemeNight, nullptr, TRUE);
+        if (g_btnThemeViolet) InvalidateRect(g_btnThemeViolet, nullptr, TRUE);
+        if (g_btnThemeOcean) InvalidateRect(g_btnThemeOcean, nullptr, TRUE);
+    }
+}
+
+static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool navActive, bool themeCard, bool themeActive) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 
     COLORREF bg, fg, border;
-    if (nav) {
+    if (themeCard) {
+        bg = themeActive ? RGB(30, 24, 52) : C_BTN;
+        fg = C_TEXT;
+        border = themeActive ? C_ACCENT : C_BORDER;
+    } else if (nav) {
         bg = navActive ? RGB(30, 24, 52) : C_SIDE;
         fg = navActive ? C_ACC2 : C_MUTED;
         border = navActive ? RGB(60, 48, 100) : C_SIDE;
@@ -554,12 +594,41 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool na
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HBRUSH oldBr = (HBRUSH)SelectObject(hdc, br);
     HPEN oldPen = (HPEN)SelectObject(hdc, pen);
-    int rad = nav ? 10 : 8;
+    int rad = themeCard ? 12 : (nav ? 10 : 8);
     RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
     SelectObject(hdc, oldBr);
     SelectObject(hdc, oldPen);
     DeleteObject(br);
     DeleteObject(pen);
+
+    // Theme card: draw color swatch circle
+    if (themeCard) {
+        int id = (int)dis->CtlID;
+        COLORREF sw = C_ACCENT;
+        if (id == ID_THEME_VIOLET) sw = RGB(232, 121, 249);
+        else if (id == ID_THEME_OCEAN) sw = RGB(56, 189, 248);
+        else sw = RGB(167, 139, 250);
+        int cx = (rc.left + rc.right) / 2;
+        int cy = rc.top + 28;
+        HBRUSH sbr = CreateSolidBrush(sw);
+        HPEN spen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+        SelectObject(hdc, sbr);
+        SelectObject(hdc, spen);
+        Ellipse(hdc, cx - 14, cy - 14, cx + 14, cy + 14);
+        DeleteObject(sbr);
+        DeleteObject(spen);
+
+        wchar_t text[64]{};
+        GetWindowTextW(dis->hwndItem, text, 64);
+        RECT tr = rc;
+        tr.top = cy + 20;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, fg);
+        HFONT oldF = (HFONT)SelectObject(hdc, themeActive ? g_fontBold : g_font);
+        DrawTextW(hdc, text, -1, &tr, DT_CENTER | DT_TOP | DT_SINGLELINE);
+        SelectObject(hdc, oldF);
+        return;
+    }
 
     wchar_t text[64]{};
     GetWindowTextW(dis->hwndItem, text, 64);
@@ -596,22 +665,50 @@ static void Layout(HWND hwnd) {
     int mainX = side;
     int mainW = W - side;
 
+    // Hide theme panel by default
+    auto showTheme = [&](bool on) {
+        int cmd = on ? SW_SHOW : SW_HIDE;
+        if (g_lblThemeTitle) ShowWindow(g_lblThemeTitle, cmd);
+        if (g_lblThemeDesc) ShowWindow(g_lblThemeDesc, cmd);
+        if (g_btnThemeNight) ShowWindow(g_btnThemeNight, cmd);
+        if (g_btnThemeViolet) ShowWindow(g_btnThemeViolet, cmd);
+        if (g_btnThemeOcean) ShowWindow(g_btnThemeOcean, cmd);
+        if (g_lblThemeHint) ShowWindow(g_lblThemeHint, cmd);
+    };
+
     if (g_view == 0) {
+        // Editor: code on top, console strip under
         int edH = (contentH * 2) / 3;
+        if (edH < 120) edH = contentH - 100;
         MoveWindow(g_editor, mainX, top, mainW, edH, TRUE);
         MoveWindow(g_log, mainX, top + edH, mainW, contentH - edH, TRUE);
         ShowWindow(g_editor, SW_SHOW);
         ShowWindow(g_log, SW_SHOW);
+        showTheme(false);
     } else if (g_view == 1) {
+        // Console only — full pane
         MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
         MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
         ShowWindow(g_editor, SW_HIDE);
         ShowWindow(g_log, SW_SHOW);
+        showTheme(false);
     } else {
+        // Theme panel — hide editor/log, show cards
         MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
-        MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
+        MoveWindow(g_log, mainX, top, mainW, 1, TRUE);
         ShowWindow(g_editor, SW_HIDE);
-        ShowWindow(g_log, SW_SHOW);
+        ShowWindow(g_log, SW_HIDE);
+        showTheme(true);
+        int tx = mainX + 36;
+        int ty = top + 28;
+        MoveWindow(g_lblThemeTitle, tx, ty, 420, 28, TRUE);
+        MoveWindow(g_lblThemeDesc, tx, ty + 34, 480, 40, TRUE);
+        int cardY = ty + 90;
+        int cardW = 120, cardH = 110, gap = 16;
+        MoveWindow(g_btnThemeNight, tx, cardY, cardW, cardH, TRUE);
+        MoveWindow(g_btnThemeViolet, tx + cardW + gap, cardY, cardW, cardH, TRUE);
+        MoveWindow(g_btnThemeOcean, tx + 2 * (cardW + gap), cardY, cardW, cardH, TRUE);
+        MoveWindow(g_lblThemeHint, tx, cardY + cardH + 18, 480, 24, TRUE);
     }
 
     MoveWindow(g_status, 16, H - 24, W - 32, 18, TRUE);
@@ -623,11 +720,10 @@ static void Layout(HWND hwnd) {
         if (k) ShowWindow(k, SW_SHOW);
 
     InvalidateRect(hwnd, nullptr, TRUE);
-    InvalidateRect(g_btnNavEditor, nullptr, TRUE);
-    InvalidateRect(g_btnNavConsole, nullptr, TRUE);
-    InvalidateRect(g_btnNavTheme, nullptr, TRUE);
-    InvalidateRect(g_btnAttach, nullptr, TRUE);
-    InvalidateRect(g_btnExec, nullptr, TRUE);
+    HWND inv[] = { g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_btnAttach, g_btnExec,
+                   g_btnThemeNight, g_btnThemeViolet, g_btnThemeOcean };
+    for (HWND k : inv)
+        if (k) InvalidateRect(k, nullptr, TRUE);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -673,6 +769,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_lblFolder = mkStatic(L"Local project");
         SendMessageW(g_lblFolder, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
+        g_lblThemeTitle = mkStatic(L"Color accents");
+        SendMessageW(g_lblThemeTitle, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        g_lblThemeDesc = mkStatic(L"Three palettes from the Tracker preview. Accent only — layout stays locked.");
+        SendMessageW(g_lblThemeDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
+        g_btnThemeNight = mkBtn(L"Night", ID_THEME_NIGHT);
+        g_btnThemeViolet = mkBtn(L"Violet", ID_THEME_VIOLET);
+        g_btnThemeOcean = mkBtn(L"Ocean", ID_THEME_OCEAN);
+        g_lblThemeHint = mkStatic(L"Click a card to switch. Night is the default.");
+        SendMessageW(g_lblThemeHint, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+        ShowWindow(g_lblThemeTitle, SW_HIDE);
+        ShowWindow(g_lblThemeDesc, SW_HIDE);
+        ShowWindow(g_btnThemeNight, SW_HIDE);
+        ShowWindow(g_btnThemeViolet, SW_HIDE);
+        ShowWindow(g_btnThemeOcean, SW_HIDE);
+        ShowWindow(g_lblThemeHint, SW_HIDE);
+
         g_editor = CreateWindowExW(0, L"EDIT",
             L"-- Tracker / Workspace\r\n-- Demo file — Attach Roblox, then Execute\r\n\r\n"
             L"local project = {\r\n  name  = \"Tracker UI\",\r\n  theme = \"Night\",\r\n  mode  = \"preview\"\r\n}\r\n\r\n"
@@ -703,20 +815,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlType != ODT_BUTTON) break;
         int id = (int)dis->CtlID;
-        bool primary = (id == ID_ATTACH || id == ID_EXEC);
         bool nav = (id == ID_NAV_EDITOR || id == ID_NAV_CONSOLE || id == ID_NAV_THEME);
         bool navActive = (id == ID_NAV_EDITOR && g_view == 0) ||
                          (id == ID_NAV_CONSOLE && g_view == 1) ||
                          (id == ID_NAV_THEME && g_view == 2);
-        if (id == ID_ATTACH) primary = true;
-        if (id == ID_EXEC) primary = false;
-        // Attach uses accent when enabled
+        bool themeCard = (id == ID_THEME_NIGHT || id == ID_THEME_VIOLET || id == ID_THEME_OCEAN);
+        bool themeActive = (id == ID_THEME_NIGHT && g_theme == 0) ||
+                           (id == ID_THEME_VIOLET && g_theme == 1) ||
+                           (id == ID_THEME_OCEAN && g_theme == 2);
         if (id == ID_ATTACH) {
-            DrawOwnerButton(dis, true, false, false);
+            DrawOwnerButton(dis, true, false, false, false, false);
         } else if (id == ID_EXEC) {
-            DrawOwnerButton(dis, false, false, false);
+            DrawOwnerButton(dis, false, false, false, false, false);
+        } else if (themeCard) {
+            DrawOwnerButton(dis, false, false, false, true, themeActive);
         } else {
-            DrawOwnerButton(dis, false, nav, navActive);
+            DrawOwnerButton(dis, false, nav, navActive, false, false);
         }
         return TRUE;
     }
@@ -770,8 +884,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_NAV_THEME) {
             g_view = 2;
             Layout(hwnd);
-            UILog(L"[theme] Night (default accent)");
             UIStatus(L"Theme");
+            return 0;
+        }
+        if (id == ID_THEME_NIGHT) {
+            ApplyTheme(0);
+            UILog(L"[theme] Night");
+            UIStatus(L"Theme · Night");
+            return 0;
+        }
+        if (id == ID_THEME_VIOLET) {
+            ApplyTheme(1);
+            UILog(L"[theme] Violet");
+            UIStatus(L"Theme · Violet");
+            return 0;
+        }
+        if (id == ID_THEME_OCEAN) {
+            ApplyTheme(2);
+            UILog(L"[theme] Ocean");
+            UIStatus(L"Theme · Ocean");
             return 0;
         }
         if (id == ID_ATTACH) {
@@ -810,12 +941,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkMode(hdc, TRANSPARENT);
         if (ctrl == g_pill && g_pillOk) {
             SetTextColor(hdc, C_OK);
-        } else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status) {
+        } else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status ||
+                   ctrl == g_lblThemeDesc || ctrl == g_lblThemeHint) {
             SetTextColor(hdc, C_MUTED);
         } else {
             SetTextColor(hdc, C_TEXT);
         }
-        // Sidebar region vs main
         POINT pt{};
         MapWindowPoints(ctrl, hwnd, &pt, 1);
         if (pt.x < 196)

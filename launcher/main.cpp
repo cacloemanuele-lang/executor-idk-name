@@ -23,7 +23,9 @@ typedef LONG NTSTATUS;
 #endif
 
 static HINSTANCE g_hInst;
-static HWND g_hwnd, g_status, g_btnAttach, g_btnExec, g_log, g_editor, g_sidebar;
+static HWND g_hwnd, g_status, g_btnAttach, g_btnExec, g_log, g_editor;
+static HWND g_lblSide, g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_lblFolder;
+static int g_view = 0; // 0 editor, 1 console, 2 theme
 static HWND g_lblBrand, g_pill;
 static HFONT g_font, g_fontBold, g_fontMono;
 static HBRUSH g_brBg, g_brPanel, g_brSide, g_brEdit;
@@ -37,6 +39,9 @@ static const COLORREF C_EDIT=RGB(13,10,22), C_OK=RGB(52,211,153);
 
 #define ID_ATTACH 1001
 #define ID_EXEC   1002
+#define ID_NAV_EDITOR  1101
+#define ID_NAV_CONSOLE 1102
+#define ID_NAV_THEME   1103
 #define WM_LOG   (WM_APP+21)
 #define WM_STATUS (WM_APP+22)
 #define WM_DONE  (WM_APP+20)
@@ -132,15 +137,17 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva){
     void* stub=WriteStub(hp, entryRva);
     if(!stub){ LogBoth(L"stub alloc failed"); return false; }
 
-    // RtlCreateUserThread
+    // Hyperion kills most remote threads (0xC000071C). Do NOT hijack game threads —
+    // that corrupts registers and closes Roblox. Prefer new-thread + APC only.
+
     auto RtlCT=(PFN_RtlCreateUserThread)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlCreateUserThread");
     if(RtlCT){
         HANDLE th=nullptr;
         LONG st=RtlCT(hp,nullptr,FALSE,0,nullptr,nullptr,stub,base,&th,nullptr);
-        wchar_t b[80]; wsprintfW(b,L"RtlCreateUserThread status=0x%08X", (unsigned)st);
+        wchar_t b[80]; wsprintfW(b,L"RtlCreateUserThread status=0x%08X",(unsigned)st);
         LogBoth(b);
         if(st>=0 && th){
-            WaitForSingleObject(th,4000);
+            WaitForSingleObject(th,2500);
             DWORD ec=0; GetExitCodeThread(th,&ec); CloseHandle(th);
             wsprintfW(b,L"Rtl thread exit=0x%08X",ec); LogBoth(b);
             if(ec!=0xC0000005 && ec!=0xC000071C && ec!=0xC0000409) return true;
@@ -149,41 +156,17 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva){
 
     HANDLE ht=CreateRemoteThread(hp,nullptr,0,(LPTHREAD_START_ROUTINE)stub,base,0,nullptr);
     if(ht){
-        WaitForSingleObject(ht,3000);
+        WaitForSingleObject(ht,2500);
         DWORD ec=0; GetExitCodeThread(ht,&ec); CloseHandle(ht);
         wchar_t b[80]; wsprintfW(b,L"CreateRemoteThread exit=0x%08X",ec); LogBoth(b);
         if(ec!=0xC0000005 && ec!=0xC000071C && ec!=0xC0000409) return true;
+    } else {
+        wchar_t b[64]; wsprintfW(b,L"CreateRemoteThread err=%u",GetLastError()); LogBoth(b);
     }
 
-    // Hijack with CONTEXT_CONTROL|INTEGER
+    // APC: safe (no register clobber). Runs only if a thread enters alertable wait.
     HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
     THREADENTRY32 te{sizeof(te)};
-    int n=0;
-    if(snap!=INVALID_HANDLE_VALUE && Thread32First(snap,&te)){
-        do{
-            if(te.th32OwnerProcessID!=pid) continue;
-            HANDLE th=OpenThread(THREAD_ALL_ACCESS,FALSE,te.th32ThreadID);
-            if(!th) continue;
-            if(SuspendThread(th)==(DWORD)-1){ CloseHandle(th); continue; }
-            CONTEXT ctx{}; ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER;
-            if(!GetThreadContext(th,&ctx)){ ResumeThread(th); CloseHandle(th); continue; }
-            ctx.Rsp=(ctx.Rsp-0x28)&~0xFull;
-            SIZE_T wr=0; WriteProcessMemory(hp,(void*)ctx.Rsp,&ctx.Rip,8,&wr);
-            ctx.Rcx=(DWORD64)base; ctx.Rip=(DWORD64)stub;
-            if(SetThreadContext(th,&ctx)){
-                ResumeThread(th); CloseHandle(th); CloseHandle(snap);
-                wchar_t b[64]; wsprintfW(b,L"Hijack tid=%u",te.th32ThreadID); LogBoth(b);
-                Sleep(1200); return true;
-            }
-            ResumeThread(th); CloseHandle(th);
-            if(++n>32) break;
-        }while(Thread32Next(snap,&te));
-        CloseHandle(snap);
-    }
-    LogBoth(L"Hijack failed");
-
-    // APC
-    snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
     int q=0;
     if(snap!=INVALID_HANDLE_VALUE && Thread32First(snap,&te)){
         do{
@@ -195,9 +178,9 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva){
         }while(Thread32Next(snap,&te));
         CloseHandle(snap);
     }
-    wchar_t b[48]; wsprintfW(b,L"APC queued=%d",q); LogBoth(b);
-    if(q>0){ Sleep(2000); return true; }
-    return false;
+    wchar_t b[48]; wsprintfW(b,L"APC queued=%d (no hijack)",q); LogBoth(b);
+    // Do not claim success here — caller waits for pipe. Returning true only means "payload staged".
+    return q>0;
 }
 
 static bool MapDll(DWORD pid, const std::wstring& path){
@@ -357,22 +340,40 @@ static void AttachWorker(){
     UIStatus(L"Waiting for bridge...");
     bool ready=false;
     for(int i=0;i<80&&!ready;i++){ if(PingBridge()) ready=true; else Sleep(100); }
-    if(!ready){ UIStatus(L"Bridge not responding"); UILog(L"DllMain may be blocked by Hyperion"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return; }
+    if(!ready){ UIStatus(L"Bridge not responding"); UILog(L"DllMain blocked by Hyperion (no hijack — Roblox stays up)"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return; }
     g_attached=true; UIStatus(L"Attached"); UIPill(L"Attached",1); UILog(L"Bridge online"); PostMessageW(g_hwnd,WM_DONE,1,0);
+}
+
+static void ApplyView(){
+    // 0 = editor+log, 1 = log only (console), 2 = theme text in editor area
+    if(!g_editor||!g_log) return;
+    ShowWindow(g_editor, g_view==0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_log, SW_SHOW);
 }
 
 static void Layout(HWND hwnd){
     RECT rc; GetClientRect(hwnd,&rc);
     int W=rc.right, H=rc.bottom;
-    int side=180, top=52, bot=28, pad=12;
+    int side=180, top=52, bot=28;
     if(g_lblBrand) MoveWindow(g_lblBrand,16,14,220,24,TRUE);
     if(g_btnAttach) MoveWindow(g_btnAttach,W-320,12,90,28,TRUE);
     if(g_btnExec) MoveWindow(g_btnExec,W-220,12,90,28,TRUE);
     if(g_pill) MoveWindow(g_pill,W-120,14,100,24,TRUE);
-    if(g_sidebar) MoveWindow(g_sidebar,0,top,side,H-top-bot,TRUE);
-    if(g_editor) MoveWindow(g_editor,side,top,W-side,(H-top-bot)*2/3,TRUE);
-    if(g_log) MoveWindow(g_log,side,top+(H-top-bot)*2/3,W-side,(H-top-bot)/3,TRUE);
+    if(g_lblSide) MoveWindow(g_lblSide,12,top+8,side-24,18,TRUE);
+    if(g_btnNavEditor) MoveWindow(g_btnNavEditor,12,top+36,side-24,32,TRUE);
+    if(g_btnNavConsole) MoveWindow(g_btnNavConsole,12,top+76,side-24,32,TRUE);
+    if(g_btnNavTheme) MoveWindow(g_btnNavTheme,12,top+116,side-24,32,TRUE);
+    if(g_lblFolder) MoveWindow(g_lblFolder,12,H-bot-40,side-24,24,TRUE);
+    int contentTop=top, contentH=H-top-bot;
+    if(g_view==0){
+        if(g_editor) MoveWindow(g_editor,side,contentTop,W-side,contentH*2/3,TRUE);
+        if(g_log) MoveWindow(g_log,side,contentTop+contentH*2/3,W-side,contentH/3,TRUE);
+    } else {
+        if(g_editor) MoveWindow(g_editor,side,contentTop,W-side,0,TRUE);
+        if(g_log) MoveWindow(g_log,side,contentTop,W-side,contentH,TRUE);
+    }
     if(g_status) MoveWindow(g_status,8,H-24,W-16,20,TRUE);
+    ApplyView();
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
@@ -396,44 +397,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
         g_pill=CreateWindowW(L"STATIC",L"Not attached",WS_CHILD|WS_VISIBLE|SS_CENTER,0,0,0,0,hwnd,0,g_hInst,0);
         SendMessageW(g_pill,WM_SETFONT,(WPARAM)g_font,1);
 
-        g_sidebar=CreateWindowW(L"STATIC",L"  WORKSPACE\r\n\r\n  Editor\r\n  Console\r\n  Theme\r\n\r\n  Local project",
-            WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
-        SendMessageW(g_sidebar,WM_SETFONT,(WPARAM)g_font,1);
+                g_lblSide=CreateWindowW(L"STATIC",L"WORKSPACE",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_lblSide,WM_SETFONT,(WPARAM)g_font,TRUE);
 
-        g_editor=CreateWindowExW(0,L"EDIT",L"-- Tracker Workspace\r\n-- Attach Roblox, then Execute\r\n\r\nprint(\"Hello from Tracker\")\r\n",
-            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN|WS_BORDER,
-            0,0,0,0,hwnd,0,g_hInst,0);
-        SendMessageW(g_editor,WM_SETFONT,(WPARAM)g_fontMono,1);
+        g_btnNavEditor=CreateWindowW(L"BUTTON",L"Editor",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,0,0,0,0,hwnd,(HMENU)ID_NAV_EDITOR,g_hInst,0);
+        g_btnNavConsole=CreateWindowW(L"BUTTON",L"Console",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,0,0,0,0,hwnd,(HMENU)ID_NAV_CONSOLE,g_hInst,0);
+        g_btnNavTheme=CreateWindowW(L"BUTTON",L"Theme",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,0,0,0,0,hwnd,(HMENU)ID_NAV_THEME,g_hInst,0);
+        SendMessageW(g_btnNavEditor,WM_SETFONT,(WPARAM)g_font,TRUE);
+        SendMessageW(g_btnNavConsole,WM_SETFONT,(WPARAM)g_font,TRUE);
+        SendMessageW(g_btnNavTheme,WM_SETFONT,(WPARAM)g_font,TRUE);
 
-        g_log=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_BORDER,
-            0,0,0,0,hwnd,0,g_hInst,0);
-        SendMessageW(g_log,WM_SETFONT,(WPARAM)g_fontMono,1);
+        g_lblFolder=CreateWindowW(L"STATIC",L"Local project",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_lblFolder,WM_SETFONT,(WPARAM)g_font,TRUE);
 
-        g_status=CreateWindowW(L"STATIC",L"Ready",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
-        SendMessageW(g_status,WM_SETFONT,(WPARAM)g_font,1);
-
-        Layout(hwnd);
-        UILog(L"Tracker Workspace");
-        UILog(L"1) Start Roblox and join a place");
-        UILog(L"2) Attach  3) Execute");
-        if(!g_dllPath.empty()) UILog((L"DLL "+g_dllPath).c_str());
-        return 0;
-    }
-    case WM_SIZE: Layout(hwnd); return 0;
-    case WM_LOG:{
-        wchar_t* s=(wchar_t*)lp; if(s&&g_log){ int n=GetWindowTextLengthW(g_log); SendMessageW(g_log,EM_SETSEL,n,n);
-            std::wstring line=s; line+=L"\r\n"; SendMessageW(g_log,EM_REPLACESEL,0,(LPARAM)line.c_str()); }
-        if(s) LocalFree(s); return 0;
-    }
-    case WM_STATUS:{ wchar_t* s=(wchar_t*)lp; if(s&&g_status) SetWindowTextW(g_status,s); if(s) LocalFree(s); return 0; }
-    case WM_PILL:{ wchar_t* s=(wchar_t*)lp; if(s&&g_pill) SetWindowTextW(g_pill,s); if(s) LocalFree(s); return 0; }
-    case WM_DONE:{
-        g_busy=false; EnableWindow(g_btnAttach,TRUE);
         if(wp) EnableWindow(g_btnExec,TRUE);
         return 0;
     }
     case WM_COMMAND:
-        if(LOWORD(wp)==ID_ATTACH){
+                if(LOWORD(wp)==ID_NAV_EDITOR){ g_view=0; Layout(hwnd); UIStatus(L"Editor"); return 0; }
+        if(LOWORD(wp)==ID_NAV_CONSOLE){ g_view=1; Layout(hwnd); UIStatus(L"Console"); return 0; }
+        if(LOWORD(wp)==ID_NAV_THEME){
+            g_view=1; Layout(hwnd);
+            UILog(L"Theme: Night (default)");
+            UIStatus(L"Theme");
+            return 0;
+        }
+if(LOWORD(wp)==ID_ATTACH){
             if(g_busy.exchange(true)) return 0;
             EnableWindow(g_btnAttach,FALSE);
             std::thread([]{ AttachWorker(); }).detach();
@@ -454,7 +443,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
         break;
     case WM_CTLCOLORSTATIC:{
         HDC hdc=(HDC)wp; SetTextColor(hdc,C_TEXT); SetBkColor(hdc,C_BG);
-        if((HWND)lp==g_sidebar){ SetBkColor(hdc,C_SIDE); return (LRESULT)g_brSide; }
         return (LRESULT)g_brBg;
     }
     case WM_CTLCOLOREDIT:{

@@ -837,11 +837,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LOG: {
         wchar_t* s = (wchar_t*)lp;
         if (s && g_log) {
-            int n = GetWindowTextLengthW(g_log);
-            SendMessageW(g_log, EM_SETSEL, n, n);
-            std::wstring line = s;
-            line += L"\r\n";
-            SendMessageW(g_log, EM_REPLACESEL, 0, (LPARAM)line.c_str());
+            // Drop theme noise — never append to console
+            if (!wcsstr(s, L"[theme]") && !wcsstr(s, L"[Theme]")) {
+                int n = GetWindowTextLengthW(g_log);
+                SendMessageW(g_log, EM_SETSEL, n, n);
+                std::wstring line = s;
+                line += L"\r\n";
+                SendMessageW(g_log, EM_REPLACESEL, 0, (LPARAM)line.c_str());
+            }
         }
         if (s) LocalFree(s);
         return 0;

@@ -8,26 +8,37 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Image with VS 2022 preinstalled (windows-latest may drift)
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: Configure (Ninja + MSVC)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --parallel
 
       - name: Collect
         shell: pwsh
         run: |
-          mkdir out -Force
-          Copy-Item -Force build/executor/Release/executor.dll out/ -ErrorAction SilentlyContinue
-          Copy-Item -Force build/launcher/Release/TrackerWorkspace.exe out/ -ErrorAction SilentlyContinue
-          # alternate paths
-          Get-ChildItem -Recurse build -Filter executor.dll | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName out/executor.dll -Force }
-          Get-ChildItem -Recurse build -Filter TrackerWorkspace.exe | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName out/TrackerWorkspace.exe -Force }
-          Get-ChildItem out
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem -Recurse build -Filter executor.dll -ErrorAction SilentlyContinue |
+            Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName out/executor.dll -Force }
+          Get-ChildItem -Recurse build -Filter TrackerWorkspace.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName out/TrackerWorkspace.exe -Force }
+          # also common ninja output dirs
+          if (Test-Path build/executor/executor.dll) { Copy-Item build/executor/executor.dll out/ -Force }
+          if (Test-Path build/launcher/TrackerWorkspace.exe) { Copy-Item build/launcher/TrackerWorkspace.exe out/ -Force }
+          Get-ChildItem out -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         with:

@@ -889,19 +889,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (id == ID_THEME_NIGHT) {
             ApplyTheme(0);
-            UILog(L"[theme] Night");
             UIStatus(L"Theme · Night");
             return 0;
         }
         if (id == ID_THEME_VIOLET) {
             ApplyTheme(1);
-            UILog(L"[theme] Violet");
             UIStatus(L"Theme · Violet");
             return 0;
         }
         if (id == ID_THEME_OCEAN) {
             ApplyTheme(2);
-            UILog(L"[theme] Ocean");
             UIStatus(L"Theme · Ocean");
             return 0;
         }

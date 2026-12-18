@@ -15,6 +15,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "kernel32.lib")
+#pragma comment(lib, "msimg32.lib")
 
 #ifndef NTSTATUS
 typedef LONG NTSTATUS;
@@ -37,16 +38,32 @@ static HWND g_lblFolder = nullptr;
 static HFONT g_font = nullptr;
 static HFONT g_fontBold = nullptr;
 static HFONT g_fontMono = nullptr;
+static HFONT g_fontSmall = nullptr;
 static HBRUSH g_brBg = nullptr;
 static HBRUSH g_brEdit = nullptr;
+static HBRUSH g_brSide = nullptr;
+static HBRUSH g_brPanel = nullptr;
+static HBRUSH g_brAccent = nullptr;
+static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
-static int g_view = 0; // 0 editor, 1 console
+static int g_view = 0; // 0 editor, 1 console, 2 theme
+static int g_pillOk = 0;
 
-static const COLORREF C_BG   = RGB(15, 11, 26);
-static const COLORREF C_EDIT = RGB(13, 10, 22);
-static const COLORREF C_TEXT = RGB(232, 226, 245);
+/* Palette — match trackerexecutor.netlify.app */
+static const COLORREF C_BG     = RGB(10, 8, 16);
+static const COLORREF C_SIDE   = RGB(11, 9, 18);
+static const COLORREF C_PANEL  = RGB(16, 13, 26);
+static const COLORREF C_EDIT   = RGB(9, 7, 15);
+static const COLORREF C_BTN    = RGB(26, 22, 40);
+static const COLORREF C_BORDER = RGB(42, 36, 60);
+static const COLORREF C_TEXT   = RGB(243, 239, 255);
+static const COLORREF C_MUTED  = RGB(139, 130, 163);
+static const COLORREF C_ACCENT = RGB(167, 139, 250);
+static const COLORREF C_ACC2   = RGB(196, 181, 253);
+static const COLORREF C_OK     = RGB(74, 222, 128);
+static const COLORREF C_ONACC  = RGB(10, 8, 18);
 
 #define ID_ATTACH 1001
 #define ID_EXEC 1002
@@ -501,45 +518,116 @@ static void AttachWorker() {
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
+
+static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
+    HBRUSH old = (HBRUSH)SelectObject(hdc, br);
+    HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, old);
+    DeleteObject(pen);
+}
+
+static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool navActive) {
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+
+    COLORREF bg, fg, border;
+    if (nav) {
+        bg = navActive ? RGB(30, 24, 52) : C_SIDE;
+        fg = navActive ? C_ACC2 : C_MUTED;
+        border = navActive ? RGB(60, 48, 100) : C_SIDE;
+    } else if (primary) {
+        bg = disabled ? RGB(60, 50, 90) : (pressed ? C_ACC2 : C_ACCENT);
+        fg = C_ONACC;
+        border = bg;
+    } else {
+        bg = disabled ? RGB(20, 16, 30) : (pressed ? RGB(36, 30, 55) : C_BTN);
+        fg = disabled ? RGB(80, 70, 100) : C_TEXT;
+        border = C_BORDER;
+    }
+
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, br);
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    int rad = nav ? 10 : 8;
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    wchar_t text[64]{};
+    GetWindowTextW(dis->hwndItem, text, 64);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, fg);
+    HFONT font = (primary || navActive) ? g_fontBold : g_font;
+    HFONT oldF = (HFONT)SelectObject(hdc, font);
+    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldF);
+}
+
 static void Layout(HWND hwnd) {
     RECT rc{};
     GetClientRect(hwnd, &rc);
     int W = rc.right, H = rc.bottom;
     if (W < 200 || H < 200) return;
 
-    const int side = 180;
-    const int top = 56;
-    const int bot = 28;
+    const int side = 196;
+    const int top = 54;
+    const int bot = 30;
 
-    MoveWindow(g_lblBrand, 16, 16, 260, 24, TRUE);
-    MoveWindow(g_btnAttach, W - 340, 12, 100, 32, TRUE);
-    MoveWindow(g_btnExec, W - 228, 12, 100, 32, TRUE);
-    MoveWindow(g_pill, W - 116, 16, 100, 24, TRUE);
+    MoveWindow(g_lblBrand, 18, 15, 280, 24, TRUE);
+    MoveWindow(g_btnAttach, W - 348, 11, 104, 32, TRUE);
+    MoveWindow(g_btnExec, W - 236, 11, 104, 32, TRUE);
+    MoveWindow(g_pill, W - 120, 14, 104, 26, TRUE);
 
-    MoveWindow(g_lblSide, 16, top + 8, side - 32, 20, TRUE);
-    MoveWindow(g_btnNavEditor, 16, top + 40, side - 32, 36, TRUE);
-    MoveWindow(g_btnNavConsole, 16, top + 84, side - 32, 36, TRUE);
-    MoveWindow(g_btnNavTheme, 16, top + 128, side - 32, 36, TRUE);
-    MoveWindow(g_lblFolder, 16, H - bot - 40, side - 32, 20, TRUE);
+    MoveWindow(g_lblSide, 18, top + 10, side - 36, 18, TRUE);
+    MoveWindow(g_btnNavEditor, 14, top + 36, side - 28, 36, TRUE);
+    MoveWindow(g_btnNavConsole, 14, top + 78, side - 28, 36, TRUE);
+    MoveWindow(g_btnNavTheme, 14, top + 120, side - 28, 36, TRUE);
+    MoveWindow(g_lblFolder, 18, H - bot - 36, side - 36, 20, TRUE);
 
     int contentH = H - top - bot;
+    int mainX = side;
+    int mainW = W - side;
+
     if (g_view == 0) {
-        MoveWindow(g_editor, side, top, W - side - 8, contentH * 2 / 3, TRUE);
-        MoveWindow(g_log, side, top + contentH * 2 / 3, W - side - 8, contentH / 3, TRUE);
+        int edH = (contentH * 2) / 3;
+        MoveWindow(g_editor, mainX, top, mainW, edH, TRUE);
+        MoveWindow(g_log, mainX, top + edH, mainW, contentH - edH, TRUE);
         ShowWindow(g_editor, SW_SHOW);
-    } else {
-        MoveWindow(g_editor, side, top, W - side - 8, 1, TRUE);
-        MoveWindow(g_log, side, top, W - side - 8, contentH, TRUE);
+        ShowWindow(g_log, SW_SHOW);
+    } else if (g_view == 1) {
+        MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
+        MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
         ShowWindow(g_editor, SW_HIDE);
+        ShowWindow(g_log, SW_SHOW);
+    } else {
+        MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
+        MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
+        ShowWindow(g_editor, SW_HIDE);
+        ShowWindow(g_log, SW_SHOW);
     }
-    MoveWindow(g_status, 12, H - 22, W - 24, 18, TRUE);
+
+    MoveWindow(g_status, 16, H - 24, W - 32, 18, TRUE);
 
     HWND all[] = { g_lblBrand, g_btnAttach, g_btnExec, g_pill, g_lblSide,
                    g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_lblFolder,
-                   g_log, g_status };
+                   g_status };
     for (HWND k : all)
         if (k) ShowWindow(k, SW_SHOW);
-    if (g_view == 0 && g_editor) ShowWindow(g_editor, SW_SHOW);
+
+    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidateRect(g_btnNavEditor, nullptr, TRUE);
+    InvalidateRect(g_btnNavConsole, nullptr, TRUE);
+    InvalidateRect(g_btnNavTheme, nullptr, TRUE);
+    InvalidateRect(g_btnAttach, nullptr, TRUE);
+    InvalidateRect(g_btnExec, nullptr, TRUE);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -547,9 +635,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         g_brBg = CreateSolidBrush(C_BG);
         g_brEdit = CreateSolidBrush(C_EDIT);
-        g_font = CreateFontW(16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontBold = CreateFontW(18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_fontMono = CreateFontW(15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+        g_brSide = CreateSolidBrush(C_SIDE);
+        g_brPanel = CreateSolidBrush(C_PANEL);
+        g_brAccent = CreateSolidBrush(C_ACCENT);
+        g_brBtn = CreateSolidBrush(C_BTN);
+
+        g_font = CreateFontW(15, 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontBold = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_fontMono = CreateFontW(14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+        g_fontSmall = CreateFontW(12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
         auto mkStatic = [&](const wchar_t* text) {
             HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -557,48 +651,75 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(h, WM_SETFONT, (WPARAM)g_font, TRUE);
             return h;
         };
-        auto mkBtn = [&](const wchar_t* text, int id, bool bold) {
-            HWND h = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        auto mkBtn = [&](const wchar_t* text, int id) {
+            HWND h = CreateWindowExW(0, L"BUTTON", text,
+                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 80, 28, hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
-            SendMessageW(h, WM_SETFONT, (WPARAM)(bold ? g_fontBold : g_font), TRUE);
             return h;
         };
 
         g_lblBrand = mkStatic(L"Tracker Workspace");
         SendMessageW(g_lblBrand, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        g_btnAttach = mkBtn(L"Attach", ID_ATTACH, true);
-        g_btnExec = mkBtn(L"Execute", ID_EXEC, false);
+        g_btnAttach = mkBtn(L"Attach", ID_ATTACH);
+        g_btnExec = mkBtn(L"Execute", ID_EXEC);
         EnableWindow(g_btnExec, FALSE);
         g_pill = mkStatic(L"Not attached");
+        SendMessageW(g_pill, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         g_lblSide = mkStatic(L"WORKSPACE");
-        g_btnNavEditor = mkBtn(L"Editor", ID_NAV_EDITOR, false);
-        g_btnNavConsole = mkBtn(L"Console", ID_NAV_CONSOLE, false);
-        g_btnNavTheme = mkBtn(L"Theme", ID_NAV_THEME, false);
+        SendMessageW(g_lblSide, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+        g_btnNavEditor = mkBtn(L"  Editor", ID_NAV_EDITOR);
+        g_btnNavConsole = mkBtn(L"  Console", ID_NAV_CONSOLE);
+        g_btnNavTheme = mkBtn(L"  Theme", ID_NAV_THEME);
         g_lblFolder = mkStatic(L"Local project");
+        SendMessageW(g_lblFolder, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
-        g_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
-            L"-- Tracker Workspace\r\n-- Attach Roblox, then Execute\r\n\r\nprint(\"Hello from Tracker\")\r\n",
+        g_editor = CreateWindowExW(0, L"EDIT",
+            L"-- Tracker / Workspace\r\n-- Demo file — Attach Roblox, then Execute\r\n\r\n"
+            L"local project = {\r\n  name  = \"Tracker UI\",\r\n  theme = \"Night\",\r\n  mode  = \"preview\"\r\n}\r\n\r\n"
+            L"print(\"Hello from Tracker\")\r\n",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
             0, 0, 100, 100, hwnd, nullptr, g_hInst, nullptr);
         SendMessageW(g_editor, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
-        g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        g_log = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             0, 0, 100, 100, hwnd, nullptr, g_hInst, nullptr);
         SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
 
         g_status = mkStatic(L"Ready");
+        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
         Layout(hwnd);
-        UILog(L"Tracker Workspace");
-        UILog(L"1) Start Roblox and join a place");
-        UILog(L"2) Attach   3) Execute");
-        if (!g_dllPath.empty()) UILog((L"DLL " + g_dllPath).c_str());
+        UILog(L"[ok] Tracker Workspace ready");
+        UILog(L"[info] 1) Start Roblox and join a place");
+        UILog(L"[info] 2) Attach   3) Execute");
+        if (!g_dllPath.empty()) UILog((L"[info] DLL " + g_dllPath).c_str());
         return 0;
     }
     case WM_SIZE:
         Layout(hwnd);
         return 0;
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType != ODT_BUTTON) break;
+        int id = (int)dis->CtlID;
+        bool primary = (id == ID_ATTACH || id == ID_EXEC);
+        bool nav = (id == ID_NAV_EDITOR || id == ID_NAV_CONSOLE || id == ID_NAV_THEME);
+        bool navActive = (id == ID_NAV_EDITOR && g_view == 0) ||
+                         (id == ID_NAV_CONSOLE && g_view == 1) ||
+                         (id == ID_NAV_THEME && g_view == 2);
+        if (id == ID_ATTACH) primary = true;
+        if (id == ID_EXEC) primary = false;
+        // Attach uses accent when enabled
+        if (id == ID_ATTACH) {
+            DrawOwnerButton(dis, true, false, false);
+        } else if (id == ID_EXEC) {
+            DrawOwnerButton(dis, false, false, false);
+        } else {
+            DrawOwnerButton(dis, false, nav, navActive);
+        }
+        return TRUE;
+    }
     case WM_LOG: {
         wchar_t* s = (wchar_t*)lp;
         if (s && g_log) {
@@ -619,14 +740,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_PILL: {
         wchar_t* s = (wchar_t*)lp;
+        g_pillOk = (int)wp;
         if (s && g_pill) SetWindowTextW(g_pill, s);
         if (s) LocalFree(s);
+        InvalidateRect(g_pill, nullptr, TRUE);
         return 0;
     }
     case WM_DONE:
         g_busy = false;
         EnableWindow(g_btnAttach, TRUE);
         if (wp) EnableWindow(g_btnExec, TRUE);
+        InvalidateRect(g_btnAttach, nullptr, TRUE);
+        InvalidateRect(g_btnExec, nullptr, TRUE);
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp);
@@ -643,21 +768,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == ID_NAV_THEME) {
-            g_view = 1;
+            g_view = 2;
             Layout(hwnd);
-            UILog(L"Theme: Night (default)");
+            UILog(L"[theme] Night (default accent)");
             UIStatus(L"Theme");
             return 0;
         }
         if (id == ID_ATTACH) {
             if (g_busy.exchange(true)) return 0;
             EnableWindow(g_btnAttach, FALSE);
+            InvalidateRect(g_btnAttach, nullptr, TRUE);
             std::thread([] { AttachWorker(); }).detach();
             return 0;
         }
         if (id == ID_EXEC) {
             if (!g_attached && !PingBridge()) {
-                UILog(L"Attach first");
+                UILog(L"[err] Attach first");
                 return 0;
             }
             int n = GetWindowTextLengthW(g_editor);
@@ -670,9 +796,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (c == L'\r') continue;
                 script.push_back(c < 128 ? (char)c : '?');
             }
-            UILog(L"Execute...");
+            UILog(L"[info] Execute...");
             bool ok = PostScript(script);
-            UILog(ok ? L"Script sent" : L"Execute failed (pipe?)");
+            UILog(ok ? L"[ok] Script sent" : L"[err] Execute failed (pipe?)");
             UIStatus(ok ? L"Executed" : L"Execute failed");
             return 0;
         }
@@ -680,8 +806,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wp;
-        SetTextColor(hdc, C_TEXT);
-        SetBkColor(hdc, C_BG);
+        HWND ctrl = (HWND)lp;
+        SetBkMode(hdc, TRANSPARENT);
+        if (ctrl == g_pill && g_pillOk) {
+            SetTextColor(hdc, C_OK);
+        } else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status) {
+            SetTextColor(hdc, C_MUTED);
+        } else {
+            SetTextColor(hdc, C_TEXT);
+        }
+        // Sidebar region vs main
+        POINT pt{};
+        MapWindowPoints(ctrl, hwnd, &pt, 1);
+        if (pt.x < 196)
+            return (LRESULT)g_brSide;
         return (LRESULT)g_brBg;
     }
     case WM_CTLCOLOREDIT: {
@@ -691,17 +829,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)g_brEdit;
     }
     case WM_ERASEBKGND: {
+        HDC hdc = (HDC)wp;
         RECT rc;
         GetClientRect(hwnd, &rc);
-        FillRect((HDC)wp, &rc, g_brBg);
+        // full bg
+        FillRect(hdc, &rc, g_brBg);
+        // sidebar strip
+        RECT side{ 0, 54, 196, rc.bottom - 30 };
+        FillRect(hdc, &side, g_brSide);
+        // top bar
+        RECT top{ 0, 0, rc.right, 54 };
+        HBRUSH topBr = CreateSolidBrush(RGB(14, 12, 22));
+        FillRect(hdc, &top, topBr);
+        DeleteObject(topBr);
+        // separator under title
+        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        HPEN old = (HPEN)SelectObject(hdc, pen);
+        MoveToEx(hdc, 0, 53, nullptr);
+        LineTo(hdc, rc.right, 53);
+        MoveToEx(hdc, 196, 54, nullptr);
+        LineTo(hdc, 196, rc.bottom - 30);
+        MoveToEx(hdc, 0, rc.bottom - 30, nullptr);
+        LineTo(hdc, rc.right, rc.bottom - 30);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
         return 1;
     }
     case WM_DESTROY:
         if (g_font) DeleteObject(g_font);
         if (g_fontBold) DeleteObject(g_fontBold);
         if (g_fontMono) DeleteObject(g_fontMono);
+        if (g_fontSmall) DeleteObject(g_fontSmall);
         if (g_brBg) DeleteObject(g_brBg);
         if (g_brEdit) DeleteObject(g_brEdit);
+        if (g_brSide) DeleteObject(g_brSide);
+        if (g_brPanel) DeleteObject(g_brPanel);
+        if (g_brAccent) DeleteObject(g_brAccent);
+        if (g_brBtn) DeleteObject(g_brBtn);
         PostQuitMessage(0);
         return 0;
     }

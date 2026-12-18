@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tracker Workspace</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo"></div>
+        <span>Tracker Workspace</span>
+      </div>
+      <div class="top-actions">
+        <button id="btn-attach" class="btn primary" title="Inject into Roblox">Attach</button>
+        <button id="btn-exec" class="btn" disabled title="Execute script">Execute</button>
+        <span id="pill" class="pill dim">Not attached</span>
+        <button class="winbtn" data-action="minimize">—</button>
+        <button class="winbtn" data-action="maximize">□</button>
+        <button class="winbtn close" data-action="close">×</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="sidebar">
+        <div class="side-label">WORKSPACE</div>
+        <button class="nav active" data-view="editor">
+          <span class="ico">◆</span> Editor
+        </button>
+        <button class="nav" data-view="console">
+          <span class="ico">▣</span> Console
+        </button>
+        <button class="nav" data-view="theme">
+          <span class="ico">◎</span> Theme
+        </button>
+        <div class="side-footer">
+          <div class="folder">📁 Local project</div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div class="tabbar">
+          <div class="tab active"><span class="dot">📄</span> preview.lua</div>
+          <div class="tab-lang">LUA</div>
+        </div>
+
+        <div id="view-editor" class="view">
+          <div class="editor-wrap">
+            <div class="gutter" id="gutter"></div>
+            <textarea id="code" spellcheck="false">-- Tracker / Workspace
+-- Attach Roblox, then Execute
+
+print("Hello from Tracker")
+</textarea>
+          </div>
+        </div>
+
+        <div id="view-console" class="view hidden">
+          <pre id="console" class="console"></pre>
+        </div>
+
+        <div id="view-theme" class="view hidden">
+          <div class="theme-panel">
+            <h3>Theme</h3>
+            <p>Night (default)</p>
+            <p class="muted">UI revamp — single executor package, no separate injector folder.</p>
+          </div>
+        </div>
+
+        <footer class="statusbar">
+          <span id="status-left">Ready</span>
+          <span id="status-right">UTF-8 · Lua</span>
+        </footer>
+      </main>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

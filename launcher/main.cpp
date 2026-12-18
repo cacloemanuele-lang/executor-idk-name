@@ -1,0 +1,486 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+
+#include <Windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <atomic>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "kernel32.lib")
+
+#ifndef NTSTATUS
+typedef LONG NTSTATUS;
+#endif
+
+static HINSTANCE g_hInst;
+static HWND g_hwnd, g_status, g_btnAttach, g_btnExec, g_log, g_editor, g_sidebar;
+static HWND g_lblBrand, g_pill;
+static HFONT g_font, g_fontBold, g_fontMono;
+static HBRUSH g_brBg, g_brPanel, g_brSide, g_brEdit;
+static std::wstring g_dllPath;
+static std::atomic<bool> g_busy{false};
+static std::atomic<bool> g_attached{false};
+
+static const COLORREF C_BG=RGB(15,11,26), C_PANEL=RGB(22,16,34), C_SIDE=RGB(18,12,30);
+static const COLORREF C_TEXT=RGB(232,226,245), C_MUTED=RGB(139,127,168), C_ACCENT=RGB(139,92,246);
+static const COLORREF C_EDIT=RGB(13,10,22), C_OK=RGB(52,211,153);
+
+#define ID_ATTACH 1001
+#define ID_EXEC   1002
+#define WM_LOG   (WM_APP+21)
+#define WM_STATUS (WM_APP+22)
+#define WM_DONE  (WM_APP+20)
+#define WM_PILL  (WM_APP+23)
+
+static wchar_t* WDup(const wchar_t* s) {
+    size_t n = wcslen(s)+1;
+    auto* p=(wchar_t*)LocalAlloc(LMEM_FIXED,n*sizeof(wchar_t));
+    if(p) memcpy(p,s,n*sizeof(wchar_t));
+    return p;
+}
+static void UILog(const wchar_t* s){ if(g_hwnd) PostMessageW(g_hwnd,WM_LOG,0,(LPARAM)WDup(s)); }
+static void UIStatus(const wchar_t* s){ if(g_hwnd) PostMessageW(g_hwnd,WM_STATUS,0,(LPARAM)WDup(s)); }
+static void UIPill(const wchar_t* s, int ok){ if(g_hwnd) PostMessageW(g_hwnd,WM_PILL,ok,(LPARAM)WDup(s)); }
+
+static void FileLog(const wchar_t* msg){
+    wchar_t path[MAX_PATH]; GetTempPathW(MAX_PATH,path); lstrcatW(path,L"tracker_inject_log.txt");
+    HANDLE h=CreateFileW(path,FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{}; GetLocalTime(&st);
+    wchar_t line[512]; wsprintfW(line,L"[%02d:%02d:%02d] %s\r\n",st.wHour,st.wMinute,st.wSecond,msg);
+    DWORD w=0; WriteFile(h,line,(DWORD)(lstrlenW(line)*sizeof(wchar_t)),&w,nullptr); CloseHandle(h);
+}
+static void LogBoth(const wchar_t* m){ FileLog(m); UILog(m); }
+
+static DWORD FindProcess(const wchar_t* name){
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    PROCESSENTRY32W pe{sizeof(pe)}; DWORD pid=0;
+    if(Process32FirstW(snap,&pe)) do{
+        if(_wcsicmp(pe.szExeFile,name)==0){pid=pe.th32ProcessID;break;}
+    }while(Process32NextW(snap,&pe));
+    CloseHandle(snap); return pid;
+}
+
+static std::vector<uint8_t> ReadFileBytes(const wchar_t* path){
+    std::ifstream f(path,std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),{});
+}
+
+static void ApplyRelocs(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, uintptr_t newBase){
+    auto delta=(intptr_t)(newBase-nt->OptionalHeader.ImageBase); if(!delta) return;
+    auto& dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if(!dir.VirtualAddress||!dir.Size) return;
+    auto* rel=(IMAGE_BASE_RELOCATION*)(image.data()+dir.VirtualAddress);
+    auto* end=(IMAGE_BASE_RELOCATION*)((uint8_t*)rel+dir.Size);
+    while(rel<end&&rel->SizeOfBlock){
+        DWORD count=(rel->SizeOfBlock-sizeof(IMAGE_BASE_RELOCATION))/sizeof(WORD);
+        auto* list=(WORD*)(rel+1);
+        for(DWORD i=0;i<count;i++){
+            WORD type=list[i]>>12, off=list[i]&0xFFF;
+            if(type==IMAGE_REL_BASED_DIR64){ auto* p=(uint64_t*)(image.data()+rel->VirtualAddress+off); *p+=delta; }
+            else if(type==IMAGE_REL_BASED_HIGHLOW){ auto* p=(uint32_t*)(image.data()+rel->VirtualAddress+off); *p+=(uint32_t)delta; }
+        }
+        rel=(IMAGE_BASE_RELOCATION*)((uint8_t*)rel+rel->SizeOfBlock);
+    }
+}
+
+static void ResolveImports(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt){
+    auto& dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if(!dir.VirtualAddress) return;
+    auto* imp=(IMAGE_IMPORT_DESCRIPTOR*)(image.data()+dir.VirtualAddress);
+    for(;imp->Name;++imp){
+        HMODULE mod=LoadLibraryA((char*)(image.data()+imp->Name)); if(!mod) continue;
+        auto* thunk=(IMAGE_THUNK_DATA64*)(image.data()+(imp->OriginalFirstThunk?imp->OriginalFirstThunk:imp->FirstThunk));
+        auto* iat=(IMAGE_THUNK_DATA64*)(image.data()+imp->FirstThunk);
+        for(;thunk->u1.AddressOfData;++thunk,++iat){
+            if(IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal))
+                iat->u1.Function=(uintptr_t)GetProcAddress(mod,(LPCSTR)(thunk->u1.Ordinal&0xFFFF));
+            else {
+                auto* ib=(IMAGE_IMPORT_BY_NAME*)(image.data()+thunk->u1.AddressOfData);
+                iat->u1.Function=(uintptr_t)GetProcAddress(mod,(LPCSTR)ib->Name);
+            }
+        }
+    }
+}
+
+static void* WriteStub(HANDLE hp, DWORD entryRva){
+    uint8_t stub[]={
+        0x48,0x89,0xC8, 0x48,0xC7,0xC2,0x01,0x00,0x00,0x00, 0x4D,0x31,0xC0,
+        0x48,0x05,0,0,0,0, 0x48,0x83,0xEC,0x28, 0xFF,0xD0, 0x48,0x83,0xC4,0x28, 0xC3
+    };
+    memcpy(stub+14,&entryRva,4);
+    void* m=VirtualAllocEx(hp,nullptr,0x1000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    if(!m) return nullptr;
+    SIZE_T w=0; WriteProcessMemory(hp,m,stub,sizeof(stub),&w);
+    DWORD old=0; VirtualProtectEx(hp,m,0x1000,PAGE_EXECUTE_READ,&old);
+    return m;
+}
+
+using PFN_RtlCreateUserThread = LONG (NTAPI*)(HANDLE,PVOID,BOOLEAN,ULONG,PSIZE_T,PSIZE_T,PVOID,PVOID,PHANDLE,PVOID);
+
+static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva){
+    void* stub=WriteStub(hp, entryRva);
+    if(!stub){ LogBoth(L"stub alloc failed"); return false; }
+
+    // RtlCreateUserThread
+    auto RtlCT=(PFN_RtlCreateUserThread)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlCreateUserThread");
+    if(RtlCT){
+        HANDLE th=nullptr;
+        LONG st=RtlCT(hp,nullptr,FALSE,0,nullptr,nullptr,stub,base,&th,nullptr);
+        wchar_t b[80]; wsprintfW(b,L"RtlCreateUserThread status=0x%08X", (unsigned)st);
+        LogBoth(b);
+        if(st>=0 && th){
+            WaitForSingleObject(th,4000);
+            DWORD ec=0; GetExitCodeThread(th,&ec); CloseHandle(th);
+            wsprintfW(b,L"Rtl thread exit=0x%08X",ec); LogBoth(b);
+            if(ec!=0xC0000005 && ec!=0xC000071C && ec!=0xC0000409) return true;
+        }
+    }
+
+    HANDLE ht=CreateRemoteThread(hp,nullptr,0,(LPTHREAD_START_ROUTINE)stub,base,0,nullptr);
+    if(ht){
+        WaitForSingleObject(ht,3000);
+        DWORD ec=0; GetExitCodeThread(ht,&ec); CloseHandle(ht);
+        wchar_t b[80]; wsprintfW(b,L"CreateRemoteThread exit=0x%08X",ec); LogBoth(b);
+        if(ec!=0xC0000005 && ec!=0xC000071C && ec!=0xC0000409) return true;
+    }
+
+    // Hijack with CONTEXT_CONTROL|INTEGER
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    THREADENTRY32 te{sizeof(te)};
+    int n=0;
+    if(snap!=INVALID_HANDLE_VALUE && Thread32First(snap,&te)){
+        do{
+            if(te.th32OwnerProcessID!=pid) continue;
+            HANDLE th=OpenThread(THREAD_ALL_ACCESS,FALSE,te.th32ThreadID);
+            if(!th) continue;
+            if(SuspendThread(th)==(DWORD)-1){ CloseHandle(th); continue; }
+            CONTEXT ctx{}; ctx.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER;
+            if(!GetThreadContext(th,&ctx)){ ResumeThread(th); CloseHandle(th); continue; }
+            ctx.Rsp=(ctx.Rsp-0x28)&~0xFull;
+            SIZE_T wr=0; WriteProcessMemory(hp,(void*)ctx.Rsp,&ctx.Rip,8,&wr);
+            ctx.Rcx=(DWORD64)base; ctx.Rip=(DWORD64)stub;
+            if(SetThreadContext(th,&ctx)){
+                ResumeThread(th); CloseHandle(th); CloseHandle(snap);
+                wchar_t b[64]; wsprintfW(b,L"Hijack tid=%u",te.th32ThreadID); LogBoth(b);
+                Sleep(1200); return true;
+            }
+            ResumeThread(th); CloseHandle(th);
+            if(++n>32) break;
+        }while(Thread32Next(snap,&te));
+        CloseHandle(snap);
+    }
+    LogBoth(L"Hijack failed");
+
+    // APC
+    snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    int q=0;
+    if(snap!=INVALID_HANDLE_VALUE && Thread32First(snap,&te)){
+        do{
+            if(te.th32OwnerProcessID!=pid) continue;
+            HANDLE th=OpenThread(THREAD_SET_CONTEXT,FALSE,te.th32ThreadID);
+            if(!th) continue;
+            if(QueueUserAPC((PAPCFUNC)stub,th,(ULONG_PTR)base)) q++;
+            CloseHandle(th);
+        }while(Thread32Next(snap,&te));
+        CloseHandle(snap);
+    }
+    wchar_t b[48]; wsprintfW(b,L"APC queued=%d",q); LogBoth(b);
+    if(q>0){ Sleep(2000); return true; }
+    return false;
+}
+
+static bool MapDll(DWORD pid, const std::wstring& path){
+    wchar_t lp[MAX_PATH]; GetTempPathW(MAX_PATH,lp); lstrcatW(lp,L"tracker_inject_log.txt"); DeleteFileW(lp);
+    LogBoth(L"Map start");
+    HANDLE hp=OpenProcess(PROCESS_CREATE_THREAD|PROCESS_VM_OPERATION|PROCESS_VM_WRITE|PROCESS_VM_READ|PROCESS_QUERY_INFORMATION|PROCESS_SUSPEND_RESUME,FALSE,pid);
+    if(!hp){ wchar_t b[48]; wsprintfW(b,L"OpenProcess err=%u",GetLastError()); LogBoth(b); return false; }
+    auto bytes=ReadFileBytes(path.c_str());
+    if(bytes.size()<sizeof(IMAGE_DOS_HEADER)){ LogBoth(L"DLL read fail"); CloseHandle(hp); return false; }
+    auto* dos=(IMAGE_DOS_HEADER*)bytes.data();
+    auto* nt=(IMAGE_NT_HEADERS64*)(bytes.data()+dos->e_lfanew);
+    DWORD imageSize=nt->OptionalHeader.SizeOfImage, entry=nt->OptionalHeader.AddressOfEntryPoint;
+    void* remote=VirtualAllocEx(hp,nullptr,imageSize,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    if(!remote){ LogBoth(L"VirtualAllocEx fail"); CloseHandle(hp); return false; }
+    wchar_t b[96]; wsprintfW(b,L"Remote @ 0x%p size=0x%X entry=0x%X",remote,imageSize,entry); LogBoth(b);
+    std::vector<uint8_t> mapped(imageSize,0);
+    DWORD hc=nt->OptionalHeader.SizeOfHeaders; if(hc>bytes.size()) hc=(DWORD)bytes.size();
+    memcpy(mapped.data(),bytes.data(),hc);
+    auto* sec=IMAGE_FIRST_SECTION(nt);
+    for(WORD i=0;i<nt->FileHeader.NumberOfSections;i++,sec++){
+        if(sec->SizeOfRawData && sec->PointerToRawData+sec->SizeOfRawData<=bytes.size() && sec->VirtualAddress+sec->SizeOfRawData<=imageSize)
+            memcpy(mapped.data()+sec->VirtualAddress, bytes.data()+sec->PointerToRawData, sec->SizeOfRawData);
+    }
+    ApplyRelocs(mapped,nt,(uintptr_t)remote);
+    ResolveImports(mapped,nt);
+    SIZE_T wr=0;
+    if(!WriteProcessMemory(hp,remote,mapped.data(),mapped.size(),&wr)||wr!=mapped.size()){
+        LogBoth(L"WPM fail"); VirtualFreeEx(hp,remote,0,MEM_RELEASE); CloseHandle(hp); return false;
+    }
+    sec=IMAGE_FIRST_SECTION(nt);
+    for(WORD i=0;i<nt->FileHeader.NumberOfSections;i++,sec++){
+        DWORD prot=PAGE_READONLY;
+        bool x=!!(sec->Characteristics&IMAGE_SCN_MEM_EXECUTE), w=!!(sec->Characteristics&IMAGE_SCN_MEM_WRITE);
+        if(x&&w) prot=PAGE_EXECUTE_READWRITE; else if(x) prot=PAGE_EXECUTE_READ; else if(w) prot=PAGE_READWRITE;
+        DWORD old=0; VirtualProtectEx(hp,(uint8_t*)remote+sec->VirtualAddress, sec->Misc.VirtualSize?sec->Misc.VirtualSize:sec->SizeOfRawData, prot,&old);
+    }
+    LogBoth(L"Image written — DllMain");
+    bool ok=RunDllMainRemote(hp,pid,remote,entry);
+    CloseHandle(hp);
+    return ok;
+}
+
+static std::vector<BYTE> LoadRes(int id){
+    HRSRC r=FindResourceW(g_hInst,MAKEINTRESOURCEW(id),RT_RCDATA); if(!r) return {};
+    DWORD n=SizeofResource(g_hInst,r); HGLOBAL g=LoadResource(g_hInst,r); if(!g) return {};
+    auto* p=(const BYTE*)LockResource(g); if(!p) return {}; return {p,p+n};
+}
+static bool WriteBytes(const std::wstring& path,const std::vector<BYTE>& b){
+    HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return false; DWORD w=0; WriteFile(h,b.data(),(DWORD)b.size(),&w,nullptr); CloseHandle(h); return true;
+}
+static std::wstring ExtractDll(){
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH,tmp);
+    std::wstring root=std::wstring(tmp)+L"tracker-workspace\\"; CreateDirectoryW(root.c_str(),nullptr);
+    std::wstring dll=root+L"executor.dll";
+    auto res=LoadRes(200); if(!res.empty()) WriteBytes(dll,res);
+    if(GetFileAttributesW(dll.c_str())==INVALID_FILE_ATTRIBUTES){
+        wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr,exe,MAX_PATH);
+        std::wstring dir(exe); auto s=dir.find_last_of(L"\\/"); if(s!=std::wstring::npos) dir.resize(s+1);
+        for(auto* n:{L"executor.dll",L"tracker.dll"}){ auto side=dir+n; if(GetFileAttributesW(side.c_str())!=INVALID_FILE_ATTRIBUTES) return side; }
+    }
+    return dll;
+}
+
+
+static const wchar_t* kPipeName = L"\\\\.\\pipe\\TrackerWorkspace";
+
+static HANDLE OpenPipe(DWORD waitMs = 2000) {
+    DWORD start = GetTickCount();
+    for (;;) {
+        HANDLE h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_BYTE;
+            SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+            return h;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY) {
+            if (GetTickCount() - start >= waitMs) return INVALID_HANDLE_VALUE;
+            Sleep(50);
+            continue;
+        }
+        if (!WaitNamedPipeW(kPipeName, 200)) {
+            if (GetTickCount() - start >= waitMs) return INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
+static bool ReadExact(HANDLE h, void* buf, DWORD n) {
+    BYTE* p = (BYTE*)buf; DWORD got = 0;
+    while (got < n) {
+        DWORD r = 0;
+        if (!ReadFile(h, p + got, n - got, &r, nullptr) || r == 0) return false;
+        got += r;
+    }
+    return true;
+}
+static bool WriteExact(HANDLE h, const void* buf, DWORD n) {
+    const BYTE* p = (const BYTE*)buf; DWORD sent = 0;
+    while (sent < n) {
+        DWORD w = 0;
+        if (!WriteFile(h, p + sent, n - sent, &w, nullptr) || w == 0) return false;
+        sent += w;
+    }
+    return true;
+}
+
+static bool PingBridge() {
+    HANDLE h = OpenPipe(300);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = WriteExact(h, "PING", 4);
+    char resp[4]{};
+    if (ok) ok = ReadExact(h, resp, 4) && memcmp(resp, "PONG", 4) == 0;
+    if (ok) { int32_t place = 0; ReadExact(h, &place, 4); }
+    CloseHandle(h);
+    return ok;
+}
+
+static bool PostScript(const std::string& script) {
+    HANDLE h = OpenPipe(2000);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    if (!WriteExact(h, "EXEC", 4)) { CloseHandle(h); return false; }
+    uint32_t len = (uint32_t)script.size();
+    if (!WriteExact(h, &len, 4)) { CloseHandle(h); return false; }
+    if (len && !WriteExact(h, script.data(), len)) { CloseHandle(h); return false; }
+    char tag[4]{};
+    if (!ReadExact(h, tag, 4)) { CloseHandle(h); return false; }
+    uint32_t ol = 0;
+    ReadExact(h, &ol, 4);
+    if (ol > 0 && ol < 4*1024*1024) {
+        std::string msg(ol, '\0');
+        ReadExact(h, msg.data(), ol);
+        // log first line to UI via wide conversion ascii-ish
+        std::wstring w; w.reserve(msg.size());
+        for (unsigned char c : msg) {
+            if (c == '\n') break;
+            if (c >= 32 && c < 127) w.push_back((wchar_t)c);
+        }
+        if (!w.empty()) UILog(w.c_str());
+    }
+    CloseHandle(h);
+    return memcmp(tag, "OKAY", 4) == 0 || memcmp(tag, "ERR!", 4) == 0;
+}
+
+static void AttachWorker(){
+    UIStatus(L"Attaching...");
+    UILog(L"--- Attach ---");
+    DWORD pid=FindProcess(L"RobloxPlayerBeta.exe");
+    if(!pid){ UIStatus(L"Roblox not found"); UILog(L"Start Roblox and join a place"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return; }
+    wchar_t b[48]; wsprintfW(b,L"PID %u",pid); UILog(b);
+    if(PingBridge()){ g_attached=true; UIStatus(L"Already attached"); UIPill(L"Attached",1); UILog(L"Bridge up"); PostMessageW(g_hwnd,WM_DONE,1,0); return; }
+    if(g_dllPath.empty()||GetFileAttributesW(g_dllPath.c_str())==INVALID_FILE_ATTRIBUTES){
+        UIStatus(L"executor.dll missing"); UILog(L"Place executor.dll next to TrackerWorkspace.exe"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return;
+    }
+    UILog((L"DLL "+g_dllPath).c_str());
+    if(!MapDll(pid,g_dllPath)){ UIStatus(L"Inject failed"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return; }
+    UIStatus(L"Waiting for bridge...");
+    bool ready=false;
+    for(int i=0;i<80&&!ready;i++){ if(PingBridge()) ready=true; else Sleep(100); }
+    if(!ready){ UIStatus(L"Bridge not responding"); UILog(L"DllMain may be blocked by Hyperion"); UIPill(L"Not attached",0); PostMessageW(g_hwnd,WM_DONE,0,0); return; }
+    g_attached=true; UIStatus(L"Attached"); UIPill(L"Attached",1); UILog(L"Bridge online"); PostMessageW(g_hwnd,WM_DONE,1,0);
+}
+
+static void Layout(HWND hwnd){
+    RECT rc; GetClientRect(hwnd,&rc);
+    int W=rc.right, H=rc.bottom;
+    int side=180, top=52, bot=28, pad=12;
+    if(g_lblBrand) MoveWindow(g_lblBrand,16,14,220,24,TRUE);
+    if(g_btnAttach) MoveWindow(g_btnAttach,W-320,12,90,28,TRUE);
+    if(g_btnExec) MoveWindow(g_btnExec,W-220,12,90,28,TRUE);
+    if(g_pill) MoveWindow(g_pill,W-120,14,100,24,TRUE);
+    if(g_sidebar) MoveWindow(g_sidebar,0,top,side,H-top-bot,TRUE);
+    if(g_editor) MoveWindow(g_editor,side,top,W-side,(H-top-bot)*2/3,TRUE);
+    if(g_log) MoveWindow(g_log,side,top+(H-top-bot)*2/3,W-side,(H-top-bot)/3,TRUE);
+    if(g_status) MoveWindow(g_status,8,H-24,W-16,20,TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
+    switch(msg){
+    case WM_CREATE:{
+        g_brBg=CreateSolidBrush(C_BG); g_brPanel=CreateSolidBrush(C_PANEL);
+        g_brSide=CreateSolidBrush(C_SIDE); g_brEdit=CreateSolidBrush(C_EDIT);
+        g_font=CreateFontW(16,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        g_fontBold=CreateFontW(18,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        g_fontMono=CreateFontW(15,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
+
+        g_lblBrand=CreateWindowW(L"STATIC",L"Tracker Workspace",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_lblBrand,WM_SETFONT,(WPARAM)g_fontBold,1);
+
+        g_btnAttach=CreateWindowW(L"BUTTON",L"Attach",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,0,0,0,0,hwnd,(HMENU)ID_ATTACH,g_hInst,0);
+        g_btnExec=CreateWindowW(L"BUTTON",L"Execute",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,0,0,0,0,hwnd,(HMENU)ID_EXEC,g_hInst,0);
+        EnableWindow(g_btnExec,FALSE);
+        SendMessageW(g_btnAttach,WM_SETFONT,(WPARAM)g_fontBold,1);
+        SendMessageW(g_btnExec,WM_SETFONT,(WPARAM)g_font,1);
+
+        g_pill=CreateWindowW(L"STATIC",L"Not attached",WS_CHILD|WS_VISIBLE|SS_CENTER,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_pill,WM_SETFONT,(WPARAM)g_font,1);
+
+        g_sidebar=CreateWindowW(L"STATIC",L"  WORKSPACE\r\n\r\n  Editor\r\n  Console\r\n  Theme\r\n\r\n  Local project",
+            WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_sidebar,WM_SETFONT,(WPARAM)g_font,1);
+
+        g_editor=CreateWindowExW(0,L"EDIT",L"-- Tracker Workspace\r\n-- Attach Roblox, then Execute\r\n\r\nprint(\"Hello from Tracker\")\r\n",
+            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN|WS_BORDER,
+            0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_editor,WM_SETFONT,(WPARAM)g_fontMono,1);
+
+        g_log=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|WS_BORDER,
+            0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_log,WM_SETFONT,(WPARAM)g_fontMono,1);
+
+        g_status=CreateWindowW(L"STATIC",L"Ready",WS_CHILD|WS_VISIBLE,0,0,0,0,hwnd,0,g_hInst,0);
+        SendMessageW(g_status,WM_SETFONT,(WPARAM)g_font,1);
+
+        Layout(hwnd);
+        UILog(L"Tracker Workspace");
+        UILog(L"1) Start Roblox and join a place");
+        UILog(L"2) Attach  3) Execute");
+        if(!g_dllPath.empty()) UILog((L"DLL "+g_dllPath).c_str());
+        return 0;
+    }
+    case WM_SIZE: Layout(hwnd); return 0;
+    case WM_LOG:{
+        wchar_t* s=(wchar_t*)lp; if(s&&g_log){ int n=GetWindowTextLengthW(g_log); SendMessageW(g_log,EM_SETSEL,n,n);
+            std::wstring line=s; line+=L"\r\n"; SendMessageW(g_log,EM_REPLACESEL,0,(LPARAM)line.c_str()); }
+        if(s) LocalFree(s); return 0;
+    }
+    case WM_STATUS:{ wchar_t* s=(wchar_t*)lp; if(s&&g_status) SetWindowTextW(g_status,s); if(s) LocalFree(s); return 0; }
+    case WM_PILL:{ wchar_t* s=(wchar_t*)lp; if(s&&g_pill) SetWindowTextW(g_pill,s); if(s) LocalFree(s); return 0; }
+    case WM_DONE:{
+        g_busy=false; EnableWindow(g_btnAttach,TRUE);
+        if(wp) EnableWindow(g_btnExec,TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if(LOWORD(wp)==ID_ATTACH){
+            if(g_busy.exchange(true)) return 0;
+            EnableWindow(g_btnAttach,FALSE);
+            std::thread([]{ AttachWorker(); }).detach();
+            return 0;
+        }
+        if(LOWORD(wp)==ID_EXEC){
+            if(!g_attached && !PingBridge()){ UILog(L"Attach first"); return 0; }
+            int n=GetWindowTextLengthW(g_editor);
+            std::wstring w(n+1,0); GetWindowTextW(g_editor,&w[0],n+1); w.resize(n);
+            std::string script; script.reserve(w.size());
+            for(wchar_t c:w){ if(c==L'\r') continue; script.push_back((char)(c<128?c:'?')); }
+            UILog(L"Execute...");
+            bool ok=PostScript(script);
+            UILog(ok?L"Script sent":L"Execute request failed (bridge?)");
+            UIStatus(ok?L"Executed":L"Execute failed");
+            return 0;
+        }
+        break;
+    case WM_CTLCOLORSTATIC:{
+        HDC hdc=(HDC)wp; SetTextColor(hdc,C_TEXT); SetBkColor(hdc,C_BG);
+        if((HWND)lp==g_sidebar){ SetBkColor(hdc,C_SIDE); return (LRESULT)g_brSide; }
+        return (LRESULT)g_brBg;
+    }
+    case WM_CTLCOLOREDIT:{
+        HDC hdc=(HDC)wp; SetTextColor(hdc,C_TEXT); SetBkColor(hdc,C_EDIT); return (LRESULT)g_brEdit;
+    }
+    case WM_ERASEBKGND:{ RECT rc; GetClientRect(hwnd,&rc); FillRect((HDC)wp,&rc,g_brBg); return 1; }
+    case WM_DESTROY:
+        if(g_font) DeleteObject(g_font); if(g_fontBold) DeleteObject(g_fontBold); if(g_fontMono) DeleteObject(g_fontMono);
+        if(g_brBg) DeleteObject(g_brBg); if(g_brPanel) DeleteObject(g_brPanel);
+        if(g_brSide) DeleteObject(g_brSide); if(g_brEdit) DeleteObject(g_brEdit);
+        PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show){
+    g_hInst=hi; g_dllPath=ExtractDll();
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc=WndProc; wc.hInstance=hi; wc.lpszClassName=L"TrackerWorkspace";
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW); RegisterClassExW(&wc);
+    int sw=GetSystemMetrics(SM_CXSCREEN), sh=GetSystemMetrics(SM_CYSCREEN);
+    int w=1100,h=700;
+    g_hwnd=CreateWindowExW(0,wc.lpszClassName,L"Tracker Workspace",
+        WS_OVERLAPPEDWINDOW, (sw-w)/2,(sh-h)/2,w,h,nullptr,nullptr,hi,nullptr);
+    if(!g_hwnd) return 1;
+    ShowWindow(g_hwnd,show); UpdateWindow(g_hwnd);
+    MSG msg; while(GetMessageW(&msg,nullptr,0,0)){ TranslateMessage(&msg); DispatchMessageW(&msg); }
+    return 0;
+}

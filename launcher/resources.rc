@@ -1,5 +1,0 @@
-#include <winres.h>
-100 RCDATA "../ui/index.html"
-101 RCDATA "../ui/styles.css"
-102 RCDATA "../ui/app.js"
-200 RCDATA "executor.dll"

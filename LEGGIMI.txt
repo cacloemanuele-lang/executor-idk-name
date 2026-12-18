@@ -1,0 +1,28 @@
+Tracker — file da usare
+=======================
+
+VERSIONE ROBLOX
+  version-43c2aca1168645f1
+  build 0.751.0.7511594
+  PE decryptato: https://github.com/llevel/ahh/releases/tag/version-43c2aca1168645f1
+
+COSA C'E' QUI
+  offsets/offsets.json   ancore stringhe + LEA xref dal PE decryptato
+  ui/                    UI stile trackerexecutor.netlify.app
+  executor/sunc_env.lua  bootstrap funzioni sUNC (dopo che il VM parte)
+  launcher_main.cpp      launcher nativo (Attach / Execute / pipe, no HTTP)
+
+COSA DEVI FARE
+  1) Da GitHub Actions scarica l'artifact: TrackerWorkspace.exe + executor.dll
+  2) Mettili nella stessa cartella
+  3) Roblox aperto in un posto → Attach
+  4) Se il pipe non sale: Hyperion blocca ancora DllMain (0xC000071C)
+
+OFFSETS COMPLETI
+  Sul PE decryptato lancia offset_dumper di llevel/ahh e sostituisci
+  offsets/offsets.json con quello generato (FakeDataModel, luau_load, ecc.)
+
+ANCHORE UTILI (RVA) gia' nel json
+  WaitingHybridScriptsJob  string 0x77ccad8  xref 0x20e0e99  fn~0x20e0d40
+  loadstring               string 0x77cb138  xref 0x21a3978  fn~0x21a396c
+  ScriptContext            string 0x7706d28  xref 0x4078ca2

@@ -56,10 +56,11 @@ static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
-static int g_view = 0;
+static int g_view = 0; // 0 editor, 1 console, 2 theme
 static int g_pillOk = 0;
-static int g_theme = 0;
+static int g_theme = 0; // 0 night, 1 violet, 2 ocean
 
+/* Palette — match trackerexecutor.netlify.app */
 static const COLORREF C_BG     = RGB(10, 8, 16);
 static const COLORREF C_SIDE   = RGB(11, 9, 18);
 static const COLORREF C_PANEL  = RGB(16, 13, 26);
@@ -85,6 +86,10 @@ static const COLORREF C_ONACC  = RGB(10, 8, 18);
 #define WM_STATUS (WM_APP + 22)
 #define WM_DONE (WM_APP + 20)
 #define WM_PILL (WM_APP + 23)
+
+#ifndef THREAD_CREATE_FLAGS_CREATE_SUSPENDED
+#define THREAD_CREATE_FLAGS_CREATE_SUSPENDED 0x00000001
+#endif
 
 static wchar_t* WDup(const wchar_t* s) {
     size_t n = wcslen(s) + 1;
@@ -172,6 +177,11 @@ static void ApplyRelocs(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, uin
 static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
     SIZE_T read = 0;
     return ReadProcessMemory(hp, (LPCVOID)addr, buf, size, &read) && read == size;
+}
+
+static bool WriteRemote(HANDLE hp, uintptr_t addr, const void* buf, size_t size) {
+    SIZE_T written = 0;
+    return WriteProcessMemory(hp, (LPVOID)addr, buf, size, &written) && written == size;
 }
 
 static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
@@ -330,6 +340,162 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
     }
 }
 
+/* ---------- Hyperion thread map bypass ---------- */
+
+// RVA in RobloxPlayerBeta.dll della thread map (da aggiornare ad ogni update di Hyperion)
+static const uintptr_t kHyperionThreadMapRva = 0x286210;
+
+static void LogHexDump(const wchar_t* title, uintptr_t addr, const uint8_t* data, size_t size) {
+    wchar_t buf[256];
+    wsprintfW(buf, L"%s @ 0x%llX", title, (unsigned long long)addr);
+    LogBoth(buf);
+    for (size_t i = 0; i < size; i += 16) {
+        wchar_t line[128] = {};
+        wchar_t* p = line;
+        p += wsprintfW(p, L"  +%02X: ", (unsigned)i);
+        for (size_t j = 0; j < 16 && i + j < size; ++j) {
+            p += wsprintfW(p, L"%02X ", data[i + j]);
+        }
+        LogBoth(line);
+    }
+}
+
+static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t startAddr) {
+    uintptr_t rbxDll = GetRemoteModuleBase(pid, "RobloxPlayerBeta.dll");
+    if (!rbxDll) {
+        LogBoth(L"Hyperion bypass: RobloxPlayerBeta.dll base not found");
+        return false;
+    }
+
+    uintptr_t mapAddr = rbxDll + kHyperionThreadMapRva;
+    uint8_t hdr[0x100]{};
+    if (!ReadRemote(hp, mapAddr, hdr, sizeof(hdr))) {
+        wchar_t b[128];
+        wsprintfW(b, L"Hyperion bypass: cannot read map @ 0x%llX", (unsigned long long)mapAddr);
+        LogBoth(b);
+        return false;
+    }
+    LogHexDump(L"Hyperion map dump", mapAddr, hdr, 0x80);
+
+    // Interpretazione best-effort della struttura:
+    // Spesso la mappa è un puntatore a lista/array in [mapAddr+0x0] o [mapAddr+0x8].
+    uintptr_t head = 0;
+    for (size_t off = 0; off <= 0x20; off += 8) {
+        uintptr_t cand = 0;
+        memcpy(&cand, hdr + off, sizeof(cand));
+        if (cand > 0x10000) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQueryEx(hp, (LPCVOID)cand, &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_NOACCESS)) {
+                head = cand;
+                break;
+            }
+        }
+    }
+
+    // Alloca un nodo remoto per la nuova entry
+    uintptr_t node = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!node) {
+        LogBoth(L"Hyperion bypass: VirtualAllocEx node failed");
+        return false;
+    }
+
+    // Layout entry documentato: { Next, Prev, ThreadId, TimeCreated, StartAddress }
+    struct ThreadNode {
+        uintptr_t next;
+        uintptr_t prev;
+        DWORD     tid;
+        DWORD     pad0;
+        uint64_t  timeCreated;
+        uintptr_t startAddress;
+        uintptr_t arg;
+    } n{};
+
+    n.next = head;
+    n.prev = 0;
+    n.tid = tid;
+    n.timeCreated = GetTickCount64();
+    n.startAddress = startAddr;
+
+    if (!WriteRemote(hp, node, &n, sizeof(n))) {
+        LogBoth(L"Hyperion bypass: write node failed");
+        return false;
+    }
+
+    if (head) {
+        // Collega il nuovo nodo in testa alla lista
+        uintptr_t prevFieldAddr = head + offsetof(ThreadNode, prev);
+        WriteRemote(hp, prevFieldAddr, &node, sizeof(node));
+    }
+
+    // Aggiorna il puntatore alla testa nella mappa
+    bool updated = false;
+    for (size_t off = 0; off <= 0x20; off += 8) {
+        uintptr_t cand = 0;
+        memcpy(&cand, hdr + off, sizeof(cand));
+        if (cand == head) {
+            if (WriteRemote(hp, mapAddr + off, &node, sizeof(node))) {
+                updated = true;
+                break;
+            }
+        }
+    }
+
+    if (!updated) {
+        // Fallback: scrive direttamente all'inizio
+        updated = WriteRemote(hp, mapAddr, &node, sizeof(node));
+    }
+
+    wchar_t b[160];
+    wsprintfW(b, L"Hyperion bypass: node @ 0x%llX inserted (tid=%u, head=0x%llX, updated=%d)",
+              (unsigned long long)node, tid, (unsigned long long)head, updated ? 1 : 0);
+    LogBoth(b);
+    return true;
+}
+
+using PFN_NtCreateThreadEx = NTSTATUS(NTAPI*)(
+    PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
+    ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+
+using PFN_RtlCreateUserThread = LONG(NTAPI*)(
+    HANDLE, PVOID, BOOLEAN, ULONG, PSIZE_T, PSIZE_T,
+    PVOID, PVOID, PHANDLE, PVOID);
+
+static HANDLE CreateSuspendedRemoteThread(HANDLE hp, void* start, void* param, DWORD& outTid) {
+    outTid = 0;
+
+    auto ntCreate = (PFN_NtCreateThreadEx)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "NtCreateThreadEx");
+    if (ntCreate) {
+        HANDLE th = nullptr;
+        NTSTATUS st = ntCreate(&th, THREAD_ALL_ACCESS, nullptr, hp, start, param,
+                               THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, nullptr);
+        wchar_t b[128];
+        wsprintfW(b, L"NtCreateThreadEx(suspended) status=0x%08X", (unsigned)st);
+        LogBoth(b);
+        if (st >= 0 && th) {
+            outTid = GetThreadId(th);
+            return th;
+        }
+    }
+
+    auto rtlCreate = (PFN_RtlCreateUserThread)GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlCreateUserThread");
+    if (rtlCreate) {
+        HANDLE th = nullptr;
+        LONG st = rtlCreate(hp, nullptr, TRUE, 0, nullptr, nullptr, start, param, &th, nullptr);
+        wchar_t b[128];
+        wsprintfW(b, L"RtlCreateUserThread(suspended) status=0x%08X", (unsigned)st);
+        LogBoth(b);
+        if (st >= 0 && th) {
+            outTid = GetThreadId(th);
+            return th;
+        }
+    }
+
+    return nullptr;
+}
+
 static void* WriteStub(HANDLE hp, DWORD entryRva) {
     uint8_t stub[] = {
         0x48, 0x89, 0xC8, 0x48, 0xC7, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x4D, 0x31, 0xC0,
@@ -381,56 +547,32 @@ static DWORD GetExportRva(const std::vector<uint8_t>& image, IMAGE_NT_HEADERS64*
     return 0;
 }
 
-using PFN_RtlCreateUserThread = LONG(NTAPI*)(HANDLE, PVOID, BOOLEAN, ULONG, PSIZE_T, PSIZE_T, PVOID, PVOID, PHANDLE, PVOID);
-
-static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t* label) {
-    auto RtlCT = (PFN_RtlCreateUserThread)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlCreateUserThread");
-    if (RtlCT) {
-        HANDLE th = nullptr;
-        LONG st = RtlCT(hp, nullptr, FALSE, 0, nullptr, nullptr, stub, param, &th, nullptr);
+static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t* label) {
+    DWORD tid = 0;
+    HANDLE th = CreateSuspendedRemoteThread(hp, stub, param, tid);
+    if (!th) {
         wchar_t b[128];
-        wsprintfW(b, L"%s RtlCreateUserThread status=0x%08X", label, (unsigned)st);
+        wsprintfW(b, L"%s: suspended thread creation failed", label);
         LogBoth(b);
-        if (st >= 0 && th) {
-            WaitForSingleObject(th, 2500);
-            DWORD ec = 0;
-            GetExitCodeThread(th, &ec);
-            CloseHandle(th);
-            wsprintfW(b, L"%s Rtl thread exit=0x%08X", label, ec);
-            LogBoth(b);
-            if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
-        }
+        return false;
     }
 
-    HANDLE ht = CreateRemoteThread(hp, nullptr, 0, (LPTHREAD_START_ROUTINE)stub, param, 0, nullptr);
-    if (ht) {
-        WaitForSingleObject(ht, 2500);
-        DWORD ec = 0;
-        GetExitCodeThread(ht, &ec);
-        CloseHandle(ht);
-        wchar_t b[128];
-        wsprintfW(b, L"%s CreateRemoteThread exit=0x%08X", label, ec);
-        LogBoth(b);
-        if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
-    }
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    THREADENTRY32 te{ sizeof(te) };
-    int q = 0;
-    if (snap != INVALID_HANDLE_VALUE && Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID != pid) continue;
-            HANDLE th = OpenThread(THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
-            if (!th) continue;
-            if (QueueUserAPC((PAPCFUNC)stub, th, (ULONG_PTR)param)) q++;
-            CloseHandle(th);
-        } while (Thread32Next(snap, &te));
-        CloseHandle(snap);
-    }
     wchar_t b[128];
-    wsprintfW(b, L"%s APC queued=%d (no hijack, non verificato)", label, q);
+    wsprintfW(b, L"%s: suspended tid=%u — patching Hyperion map", label, tid);
     LogBoth(b);
-    return false;
+
+    InsertHyperionThreadMap(hp, pid, tid, (uintptr_t)stub);
+
+    ResumeThread(th);
+    WaitForSingleObject(th, 2500);
+    DWORD ec = 0;
+    GetExitCodeThread(th, &ec);
+    CloseHandle(th);
+
+    wsprintfW(b, L"%s: resumed, exit=0x%08X", label, ec);
+    LogBoth(b);
+
+    return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
 }
 
 static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva) {
@@ -439,13 +581,13 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, D
         LogBoth(L"stub alloc failed");
         return false;
     }
-    if (RunStub(hp, pid, stub, base, L"entry")) return true;
+    if (RunStubWithHyperionBypass(hp, pid, stub, base, L"entry")) return true;
 
     if (initDllRva) {
         void* stub2 = WriteStubForExport(hp, initDllRva);
         if (stub2) {
-            LogBoth(L"trying InitDll export directly");
-            if (RunStub(hp, pid, stub2, base, L"InitDll")) return true;
+            LogBoth(L"trying InitDll export directly (Hyperion bypass)");
+            if (RunStubWithHyperionBypass(hp, pid, stub2, base, L"InitDll")) return true;
         } else {
             LogBoth(L"InitDll stub alloc failed");
         }

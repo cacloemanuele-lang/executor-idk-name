@@ -25,7 +25,6 @@
 #ifndef NTSTATUS
 typedef LONG NTSTATUS;
 #endif
-
 #ifndef SEC_IMAGE
 #define SEC_IMAGE 0x01000000
 #endif
@@ -115,7 +114,7 @@ static void UIPill(const wchar_t* s, int ok) {
 static void FileLog(const wchar_t* msg) {
     wchar_t path[MAX_PATH];
     GetTempPathW(MAX_PATH, path);
-    lstrcatW(path, L"tracker_inject_log.txt");
+    lstrcatW(path, L"astrix_inject_log.txt");
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -156,11 +155,6 @@ static DWORD FindProcess(const wchar_t* name) {
     return pid;
 }
 
-static std::vector<uint8_t> ReadFileBytes(const wchar_t* path) {
-    std::ifstream f(path, std::ios::binary);
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
-}
-
 static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
     SIZE_T read = 0;
     return ReadProcessMemory(hp, (LPCVOID)addr, buf, size, &read) && read == size;
@@ -199,18 +193,14 @@ static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
 }
 
 static void EnsureDllExt(const char* in, char* out, size_t outSize) {
-    if (strchr(in, '.')) {
-        strncpy_s(out, outSize, in, _TRUNCATE);
-    } else {
-        _snprintf_s(out, outSize, _TRUNCATE, "%s.dll", in);
-    }
+    if (strchr(in, '.')) strncpy_s(out, outSize, in, _TRUNCATE);
+    else _snprintf_s(out, outSize, _TRUNCATE, "%s.dll", in);
 }
 
 static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t moduleBase,
                                              const char* funcName, WORD ordinal,
                                              bool byOrdinal, int depth) {
     if (!moduleBase || depth > 8) return 0;
-
     IMAGE_DOS_HEADER dos{};
     if (!ReadRemote(hp, moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
     IMAGE_NT_HEADERS64 nt{};
@@ -228,8 +218,7 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
         if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + (ordinal - exp.Base) * sizeof(DWORD), &rva, sizeof(rva)))
             return 0;
     } else {
-        if (!funcName || !*funcName) return 0;
-        if (exp.NumberOfNames > 65536) return 0;
+        if (!funcName || !*funcName || exp.NumberOfNames > 65536) return 0;
         std::vector<DWORD> names(exp.NumberOfNames);
         if (!ReadRemote(hp, moduleBase + exp.AddressOfNames, names.data(), names.size() * sizeof(DWORD))) return 0;
         std::vector<WORD> ordinals(exp.NumberOfNames);
@@ -247,7 +236,6 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
             }
         }
     }
-
     if (rva == 0) return 0;
 
     if (rva >= expDir.VirtualAddress && rva < expDir.VirtualAddress + expDir.Size) {
@@ -257,34 +245,27 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
         if (dot == std::string::npos) return 0;
         std::string fwdDll = fwd.substr(0, dot);
         std::string fwdFunc = fwd.substr(dot + 1);
-
         char fwdDllExt[MAX_PATH];
         EnsureDllExt(fwdDll.c_str(), fwdDllExt, sizeof(fwdDllExt));
-
         uintptr_t fwdBase = GetRemoteModuleBase(pid, fwdDllExt);
         if (!fwdBase) {
             LogFmt(L"forwarder target not found: %hs", fwdDllExt);
             return 0;
         }
-
         if (fwdFunc[0] == '#') {
             WORD fwdOrd = (WORD)atoi(fwdFunc.c_str() + 1);
             return ResolveRemoteExportInternal(hp, pid, fwdBase, nullptr, fwdOrd, true, depth + 1);
         }
         return ResolveRemoteExportInternal(hp, pid, fwdBase, fwdFunc.c_str(), 0, false, depth + 1);
     }
-
     return moduleBase + rva;
 }
-
-/* ---------- relocs/imports in place su immagine SEC_IMAGE ---------- */
 
 static void ApplyRelocsRemote(HANDLE hp, uintptr_t base, IMAGE_NT_HEADERS64* nt, uintptr_t newBase) {
     int64_t delta = (int64_t)(newBase - nt->OptionalHeader.ImageBase);
     if (!delta) return;
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
     if (!dir.VirtualAddress || !dir.Size) return;
-
     uint32_t off = dir.VirtualAddress;
     uint32_t end = dir.VirtualAddress + dir.Size;
     while (off + sizeof(IMAGE_BASE_RELOCATION) <= end) {
@@ -318,7 +299,6 @@ static void ApplyRelocsRemote(HANDLE hp, uintptr_t base, IMAGE_NT_HEADERS64* nt,
 static void ResolveImportsRemoteInPlace(HANDLE hp, DWORD pid, uintptr_t base, IMAGE_NT_HEADERS64* nt) {
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
-
     uint32_t descOff = 0;
     for (;;) {
         IMAGE_IMPORT_DESCRIPTOR imp{};
@@ -352,7 +332,6 @@ static void ResolveImportsRemoteInPlace(HANDLE hp, DWORD pid, uintptr_t base, IM
         for (uint32_t i = 0;; ++i) {
             IMAGE_THUNK_DATA64 thunk{};
             if (!ReadRemote(hp, base + thunkRva + i * 8, &thunk, 8) || !thunk.u1.AddressOfData) break;
-
             uintptr_t addr = 0;
             if (IMAGE_SNAP_BY_ORDINAL64(thunk.u1.Ordinal)) {
                 WORD ord = (WORD)(thunk.u1.Ordinal & 0xFFFF);
@@ -367,7 +346,6 @@ static void ResolveImportsRemoteInPlace(HANDLE hp, DWORD pid, uintptr_t base, IM
             }
             WriteRemote(hp, base + iatRva + i * 8, &addr, 8);
         }
-
         descOff += sizeof(imp);
     }
 }
@@ -377,7 +355,6 @@ static DWORD GetExportRvaRemote(HANDLE hp, uintptr_t base, const char* name) {
     if (!ReadRemote(hp, base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
     IMAGE_NT_HEADERS64 nt{};
     if (!ReadRemote(hp, base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
-
     auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!dir.VirtualAddress || !dir.Size) return 0;
     IMAGE_EXPORT_DIRECTORY exp{};
@@ -407,7 +384,7 @@ using PFN_NtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PT
 static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     wchar_t lp[MAX_PATH];
     GetTempPathW(MAX_PATH, lp);
-    lstrcatW(lp, L"tracker_inject_log.txt");
+    lstrcatW(lp, L"astrix_inject_log.txt");
     DeleteFileW(lp);
     LogBoth(L"Map(SEC_IMAGE) start");
 
@@ -420,10 +397,15 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
         return false;
     }
 
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hFile = CreateFileW(path.c_str(),
+                               GENERIC_READ | DELETE,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               nullptr,
+                               OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+                               nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-        LogBoth(L"CreateFileW(executor.dll) fail");
+        LogFmt(L"CreateFileW(%ls) err=%u", path.c_str(), GetLastError());
         CloseHandle(hp);
         return false;
     }
@@ -440,20 +422,19 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     HANDLE hSection = nullptr;
     NTSTATUS st = NtCreateSec(&hSection, SECTION_ALL_ACCESS, nullptr, nullptr,
                               PAGE_READONLY, SEC_IMAGE, hFile);
+    CloseHandle(hFile); // delete-on-close scatta qui; la sezione tiene il backing
     if (st < 0) {
         LogFmt(L"NtCreateSection(SEC_IMAGE) status=0x%08X", (unsigned)st);
-        CloseHandle(hFile);
         CloseHandle(hp);
         return false;
     }
 
     PVOID remoteBase = nullptr;
     SIZE_T viewSize = 0;
-    st = NtMapView(hSection, hp, &remoteBase, 0, 0, nullptr, &viewSize, 1 /*ViewShare*/, 0, PAGE_READONLY);
+    st = NtMapView(hSection, hp, &remoteBase, 0, 0, nullptr, &viewSize, 1, 0, PAGE_READONLY);
     if (st < 0 || !remoteBase) {
         LogFmt(L"NtMapViewOfSection status=0x%08X", (unsigned)st);
         CloseHandle(hSection);
-        CloseHandle(hFile);
         CloseHandle(hp);
         return false;
     }
@@ -462,17 +443,10 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     LogFmt(L"Mapped SEC_IMAGE @ 0x%016llX size=0x%llX", (unsigned long long)base, (unsigned long long)viewSize);
 
     IMAGE_DOS_HEADER dos{};
-    if (!ReadRemote(hp, base, &dos, sizeof(dos))) {
-        LogBoth(L"ReadRemote DOS fail");
-        return false;
-    }
+    if (!ReadRemote(hp, base, &dos, sizeof(dos))) { LogBoth(L"ReadRemote DOS fail"); return false; }
     IMAGE_NT_HEADERS64 nt{};
-    if (!ReadRemote(hp, base + dos.e_lfanew, &nt, sizeof(nt))) {
-        LogBoth(L"ReadRemote NT fail");
-        return false;
-    }
+    if (!ReadRemote(hp, base + dos.e_lfanew, &nt, sizeof(nt))) { LogBoth(L"ReadRemote NT fail"); return false; }
 
-    // Set all sections to RWX temporarily to apply reloc/import
     auto* sec = IMAGE_FIRST_SECTION(&nt);
     for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++sec) {
         DWORD old = 0;
@@ -484,7 +458,6 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     ApplyRelocsRemote(hp, base, &nt, base);
     ResolveImportsRemoteInPlace(hp, pid, base, &nt);
 
-    // Restore per-section protections
     sec = IMAGE_FIRST_SECTION(&nt);
     for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++sec) {
         DWORD prot = PAGE_READONLY;
@@ -503,11 +476,10 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     if (!initDllRva) {
         LogBoth(L"InitDll export not found in mapped image");
         CloseHandle(hSection);
-        CloseHandle(hFile);
         CloseHandle(hp);
         return false;
     }
-    LogFmt(L"InitDll RVA=0x%X — starting CreateRemoteThread at mapped InitDll", initDllRva);
+    LogFmt(L"InitDll RVA=0x%X — CreateRemoteThread at mapped InitDll", initDllRva);
 
     HANDLE th = CreateRemoteThread(hp, nullptr, 0,
                                    (LPTHREAD_START_ROUTINE)(base + initDllRva),
@@ -515,7 +487,6 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     if (!th) {
         LogFmt(L"CreateRemoteThread err=%u", GetLastError());
         CloseHandle(hSection);
-        CloseHandle(hFile);
         CloseHandle(hp);
         return false;
     }
@@ -526,9 +497,7 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     LogFmt(L"InitDll thread exit=0x%08X", ec);
     CloseHandle(th);
     CloseHandle(hSection);
-    CloseHandle(hFile);
     CloseHandle(hp);
-
     return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
 }
 
@@ -550,29 +519,48 @@ static bool WriteBytes(const std::wstring& path, const std::vector<BYTE>& b) {
     CloseHandle(h);
     return true;
 }
+static std::vector<BYTE> ReadFileAll(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    std::vector<BYTE> buf((size_t)sz.QuadPart);
+    DWORD r = 0;
+    if (!buf.empty()) ReadFile(h, buf.data(), (DWORD)buf.size(), &r, nullptr);
+    CloseHandle(h);
+    return buf;
+}
 static std::wstring ExtractDll() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
-    std::wstring root = std::wstring(tmp) + L"tracker-workspace\\";
+    std::wstring root = std::wstring(tmp) + L"Astrix\\";
     CreateDirectoryW(root.c_str(), nullptr);
-    std::wstring dll = root + L"executor.dll";
+    std::wstring dst = root + L"Astrix.dll";
+
     auto res = LoadRes(200);
-    if (!res.empty()) WriteBytes(dll, res);
-    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring dir(exe);
-        auto s = dir.find_last_of(L"\\/");
-        if (s != std::wstring::npos) dir.resize(s + 1);
-        for (auto* n : { L"executor.dll", L"tracker.dll" }) {
-            auto side = dir + n;
-            if (GetFileAttributesW(side.c_str()) != INVALID_FILE_ATTRIBUTES) return side;
+    if (!res.empty()) {
+        WriteBytes(dst, res);
+        return dst;
+    }
+
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir(exe);
+    auto s = dir.find_last_of(L"\\/");
+    if (s != std::wstring::npos) dir.resize(s + 1);
+
+    for (auto* n : { L"Astrix.dll" }) {
+        auto side = dir + n;
+        auto bytes = ReadFileAll(side);
+        if (!bytes.empty()) {
+            WriteBytes(dst, bytes);
+            return dst;
         }
     }
-    return dll;
+    return dst;
 }
 
-static const wchar_t* kPipeName = L"\\\\.\\pipe\\TrackerWorkspace";
+static const wchar_t* kPipeName = L"\\\\.\\pipe\\AstrixBridge";
 
 static HANDLE OpenPipe(DWORD waitMs = 2000) {
     DWORD start = GetTickCount();
@@ -672,8 +660,8 @@ static void AttachWorker() {
         return;
     }
     if (g_dllPath.empty() || GetFileAttributesW(g_dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        UIStatus(L"executor.dll missing");
-        UILog(L"Place executor.dll next to TrackerWorkspace.exe");
+        UIStatus(L"Astrix.dll missing");
+        UILog(L"Place Astrix.dll next to Astrix.exe");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
@@ -693,7 +681,7 @@ static void AttachWorker() {
     }
     if (!ready) {
         UIStatus(L"Pipe not responding");
-        UILog(L"InitDll ran or died — check tracker_dll_log.txt");
+        UILog(L"InitDll ran or died — check astrix_dll_log.txt");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
@@ -705,7 +693,7 @@ static void AttachWorker() {
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
-/* ---------- GUI (invariata) ---------- */
+/* ---------- GUI ---------- */
 
 static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
     HBRUSH old = (HBRUSH)SelectObject(hdc, br);
@@ -719,16 +707,9 @@ static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
 
 static void ApplyTheme(int t) {
     g_theme = t;
-    if (t == 1) {
-        C_ACCENT = RGB(232, 121, 249);
-        C_ACC2   = RGB(240, 171, 252);
-    } else if (t == 2) {
-        C_ACCENT = RGB(56, 189, 248);
-        C_ACC2   = RGB(125, 211, 252);
-    } else {
-        C_ACCENT = RGB(167, 139, 250);
-        C_ACC2   = RGB(196, 181, 253);
-    }
+    if (t == 1) { C_ACCENT = RGB(232, 121, 249); C_ACC2 = RGB(240, 171, 252); }
+    else if (t == 2) { C_ACCENT = RGB(56, 189, 248); C_ACC2 = RGB(125, 211, 252); }
+    else { C_ACCENT = RGB(167, 139, 250); C_ACC2 = RGB(196, 181, 253); }
     if (g_brAccent) { DeleteObject(g_brAccent); g_brAccent = CreateSolidBrush(C_ACCENT); }
     if (g_hwnd) {
         InvalidateRect(g_hwnd, nullptr, TRUE);
@@ -750,23 +731,10 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool na
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 
     COLORREF bg, fg, border;
-    if (themeCard) {
-        bg = themeActive ? RGB(30, 24, 52) : C_BTN;
-        fg = C_TEXT;
-        border = themeActive ? C_ACCENT : C_BORDER;
-    } else if (nav) {
-        bg = navActive ? RGB(30, 24, 52) : C_SIDE;
-        fg = navActive ? C_ACC2 : C_MUTED;
-        border = navActive ? RGB(60, 48, 100) : C_SIDE;
-    } else if (primary) {
-        bg = disabled ? RGB(60, 50, 90) : (pressed ? C_ACC2 : C_ACCENT);
-        fg = C_ONACC;
-        border = bg;
-    } else {
-        bg = disabled ? RGB(20, 16, 30) : (pressed ? RGB(36, 30, 55) : C_BTN);
-        fg = disabled ? RGB(80, 70, 100) : C_TEXT;
-        border = C_BORDER;
-    }
+    if (themeCard) { bg = themeActive ? RGB(30, 24, 52) : C_BTN; fg = C_TEXT; border = themeActive ? C_ACCENT : C_BORDER; }
+    else if (nav) { bg = navActive ? RGB(30, 24, 52) : C_SIDE; fg = navActive ? C_ACC2 : C_MUTED; border = navActive ? RGB(60, 48, 100) : C_SIDE; }
+    else if (primary) { bg = disabled ? RGB(60, 50, 90) : (pressed ? C_ACC2 : C_ACCENT); fg = C_ONACC; border = bg; }
+    else { bg = disabled ? RGB(20, 16, 30) : (pressed ? RGB(36, 30, 55) : C_BTN); fg = disabled ? RGB(80, 70, 100) : C_TEXT; border = C_BORDER; }
 
     HBRUSH br = CreateSolidBrush(bg);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -887,16 +855,13 @@ static void Layout(HWND hwnd) {
     MoveWindow(g_status, 16, H - 24, W - 32, 18, TRUE);
 
     HWND all[] = { g_lblBrand, g_btnAttach, g_btnExec, g_pill, g_lblSide,
-                   g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_lblFolder,
-                   g_status };
-    for (HWND k : all)
-        if (k) ShowWindow(k, SW_SHOW);
+                   g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_lblFolder, g_status };
+    for (HWND k : all) if (k) ShowWindow(k, SW_SHOW);
 
     InvalidateRect(hwnd, nullptr, TRUE);
     HWND inv[] = { g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_btnAttach, g_btnExec,
                    g_btnThemeNight, g_btnThemeViolet, g_btnThemeOcean };
-    for (HWND k : inv)
-        if (k) InvalidateRect(k, nullptr, TRUE);
+    for (HWND k : inv) if (k) InvalidateRect(k, nullptr, TRUE);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -921,13 +886,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return h;
         };
         auto mkBtn = [&](const wchar_t* text, int id) {
-            HWND h = CreateWindowExW(0, L"BUTTON", text,
-                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                     0, 0, 80, 28, hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
-            return h;
+            return CreateWindowExW(0, L"BUTTON", text,
+                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   0, 0, 80, 28, hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
         };
 
-        g_lblBrand = mkStatic(L"Tracker Workspace");
+        g_lblBrand = mkStatic(L"Astrix Workspace");
         SendMessageW(g_lblBrand, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         g_btnAttach = mkBtn(L"Attach", ID_ATTACH);
         g_btnExec = mkBtn(L"Execute", ID_EXEC);
@@ -944,7 +908,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_lblThemeTitle = mkStatic(L"Color accents");
         SendMessageW(g_lblThemeTitle, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        g_lblThemeDesc = mkStatic(L"Three palettes from the Tracker preview. Accent only — layout stays locked.");
+        g_lblThemeDesc = mkStatic(L"Three palettes from the Astrix preview. Accent only — layout stays locked.");
         SendMessageW(g_lblThemeDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_btnThemeNight = mkBtn(L"Night", ID_THEME_NIGHT);
         g_btnThemeViolet = mkBtn(L"Violet", ID_THEME_VIOLET);
@@ -959,9 +923,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(g_lblThemeHint, SW_HIDE);
 
         g_editor = CreateWindowExW(0, L"EDIT",
-            L"-- Tracker / Workspace\r\n-- Demo file — Attach Roblox, then Execute\r\n\r\n"
-            L"local project = {\r\n  name  = \"Tracker UI\",\r\n  theme = \"Night\",\r\n  mode  = \"preview\"\r\n}\r\n\r\n"
-            L"print(\"Hello from Tracker\")\r\n",
+            L"-- Astrix / Workspace\r\n-- Demo file — Attach Roblox, then Execute\r\n\r\n"
+            L"local project = {\r\n  name  = \"Astrix UI\",\r\n  theme = \"Night\",\r\n  mode  = \"preview\"\r\n}\r\n\r\n"
+            L"print(\"Hello from Astrix\")\r\n",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
             0, 0, 100, 100, hwnd, nullptr, g_hInst, nullptr);
         SendMessageW(g_editor, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -975,7 +939,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
         Layout(hwnd);
-        UILog(L"[ok] Tracker Workspace ready");
+        UILog(L"[ok] Astrix Workspace ready");
         UILog(L"[info] 1) Start Roblox and join a place");
         UILog(L"[info] 2) Attach   3) Execute");
         if (!g_dllPath.empty()) UILog((L"[info] DLL " + g_dllPath).c_str());
@@ -996,15 +960,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool themeActive = (id == ID_THEME_NIGHT && g_theme == 0) ||
                            (id == ID_THEME_VIOLET && g_theme == 1) ||
                            (id == ID_THEME_OCEAN && g_theme == 2);
-        if (id == ID_ATTACH) {
-            DrawOwnerButton(dis, true, false, false, false, false);
-        } else if (id == ID_EXEC) {
-            DrawOwnerButton(dis, false, false, false, false, false);
-        } else if (themeCard) {
-            DrawOwnerButton(dis, false, false, false, true, themeActive);
-        } else {
-            DrawOwnerButton(dis, false, nav, navActive, false, false);
-        }
+        if (id == ID_ATTACH) DrawOwnerButton(dis, true, false, false, false, false);
+        else if (id == ID_EXEC) DrawOwnerButton(dis, false, false, false, false, false);
+        else if (themeCard) DrawOwnerButton(dis, false, false, false, true, themeActive);
+        else DrawOwnerButton(dis, false, nav, navActive, false, false);
         return TRUE;
     }
     case WM_LOG: {
@@ -1058,10 +1017,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == ID_EXEC) {
-            if (!g_attached && !PingBridge()) {
-                UILog(L"[err] Attach first");
-                return 0;
-            }
+            if (!g_attached && !PingBridge()) { UILog(L"[err] Attach first"); return 0; }
             int n = GetWindowTextLengthW(g_editor);
             std::wstring w(n + 1, 0);
             GetWindowTextW(g_editor, &w[0], n + 1);
@@ -1112,12 +1068,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DeleteObject(topBr);
         HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
         HPEN old = (HPEN)SelectObject(hdc, pen);
-        MoveToEx(hdc, 0, 53, nullptr);
-        LineTo(hdc, rc.right, 53);
-        MoveToEx(hdc, 196, 54, nullptr);
-        LineTo(hdc, 196, rc.bottom - 30);
-        MoveToEx(hdc, 0, rc.bottom - 30, nullptr);
-        LineTo(hdc, rc.right, rc.bottom - 30);
+        MoveToEx(hdc, 0, 53, nullptr); LineTo(hdc, rc.right, 53);
+        MoveToEx(hdc, 196, 54, nullptr); LineTo(hdc, 196, rc.bottom - 30);
+        MoveToEx(hdc, 0, rc.bottom - 30, nullptr); LineTo(hdc, rc.right, rc.bottom - 30);
         SelectObject(hdc, old);
         DeleteObject(pen);
         return 1;
@@ -1146,7 +1099,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hi;
-    wc.lpszClassName = L"TrackerWorkspace";
+    wc.lpszClassName = L"AstrixWorkspace";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassExW(&wc);
@@ -1154,7 +1107,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int w = 1100, h = 700;
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Tracker Workspace",
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix Workspace",
         WS_OVERLAPPEDWINDOW,
         (sw - w) / 2, (sh - h) / 2, w, h,
         nullptr, nullptr, hi, nullptr);

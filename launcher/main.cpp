@@ -5,6 +5,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <wininet.h>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -21,6 +22,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "wininet.lib")
 
 #ifndef NTSTATUS
 typedef LONG NTSTATUS;
@@ -59,11 +61,10 @@ static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
-static int g_view = 0; // 0 editor, 1 console, 2 theme
+static int g_view = 0;
 static int g_pillOk = 0;
-static int g_theme = 0; // 0 night, 1 violet, 2 ocean
+static int g_theme = 0;
 
-/* Palette — match trackerexecutor.netlify.app */
 static const COLORREF C_BG     = RGB(10, 8, 16);
 static const COLORREF C_SIDE   = RGB(11, 9, 18);
 static const COLORREF C_PANEL  = RGB(16, 13, 26);
@@ -341,110 +342,132 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
     }
 }
 
-/* ---------- Hyperion thread map bypass ---------- */
+/* ---------- Hyperion thread map bypass (scan + RVA) ---------- */
 
-// RVA in RobloxPlayerBeta.dll della thread map (da aggiornare ad ogni update di Hyperion)
-static const uintptr_t kHyperionThreadMapRva = 0x286210;
+struct ThreadNode {
+    uintptr_t next;
+    uintptr_t prev;
+    DWORD     tid;
+    DWORD     pad0;
+    uint64_t  timeCreated;
+    uintptr_t startAddress;
+    uintptr_t arg;
+};
 
-static void LogHexDump(const wchar_t* title, uintptr_t addr, const uint8_t* data, size_t size) {
-    LogFmt(L"%ls @ 0x%016llX", title, (unsigned long long)addr);
-    for (size_t i = 0; i < size; i += 16) {
-        wchar_t line[256] = {};
-        wchar_t* p = line;
-        size_t rem = _countof(line);
-        p += swprintf_s(p, rem, L"  +%02X: ", (unsigned)i);
-        rem = _countof(line) - (p - line);
-        for (size_t j = 0; j < 16 && i + j < size; ++j) {
-            p += swprintf_s(p, rem, L"%02X ", data[i + j]);
-            rem = _countof(line) - (p - line);
-        }
-        LogBoth(line);
-    }
+static bool ValidateThreadNode(HANDLE hp, uintptr_t head, uintptr_t rbxDll, uintptr_t& outNext) {
+    outNext = 0;
+    if (head < 0x10000 || head > 0x7FFFFFFFFFFFULL) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQueryEx(hp, (LPCVOID)head, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+
+    ThreadNode n{};
+    if (!ReadRemote(hp, head, &n, sizeof(n))) return false;
+    if (n.tid < 4 || n.tid > 100000) return false;
+    if (n.startAddress < rbxDll || n.startAddress > rbxDll + 0x20000000ULL) return false;
+    outNext = n.next;
+    return true;
 }
 
-static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t startAddr) {
+static bool FindHyperionThreadMap(HANDLE hp, DWORD pid, uintptr_t& outMapAddr, uintptr_t& outHead) {
     uintptr_t rbxDll = GetRemoteModuleBase(pid, "RobloxPlayerBeta.dll");
-    if (!rbxDll) {
-        LogBoth(L"Hyperion bypass: RobloxPlayerBeta.dll base not found");
-        return false;
-    }
+    if (!rbxDll) { LogBoth(L"scan: RobloxPlayerBeta.dll base not found"); return false; }
 
-    uintptr_t mapAddr = rbxDll + kHyperionThreadMapRva;
-    uint8_t hdr[0x100]{};
-    if (!ReadRemote(hp, mapAddr, hdr, sizeof(hdr))) {
-        LogFmt(L"Hyperion bypass: cannot read map @ 0x%016llX", (unsigned long long)mapAddr);
-        return false;
-    }
-    LogHexDump(L"Hyperion map dump", mapAddr, hdr, 0x80);
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadRemote(hp, rbxDll, &dos, sizeof(dos))) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemote(hp, rbxDll + dos.e_lfanew, &nt, sizeof(nt))) return false;
 
-    // Interpretazione best-effort della struttura:
-    // Spesso la mappa è un puntatore a lista/array in [mapAddr+0x0] o [mapAddr+0x8].
-    uintptr_t head = 0;
-    for (size_t off = 0; off <= 0x20; off += 8) {
-        uintptr_t cand = 0;
-        memcpy(&cand, hdr + off, sizeof(cand));
-        if (cand > 0x10000) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQueryEx(hp, (LPCVOID)cand, &mbi, sizeof(mbi)) &&
-                mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_NOACCESS)) {
-                head = cand;
-                break;
+    auto* sec = IMAGE_FIRST_SECTION(&nt);
+    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; i++, sec++) {
+        char name[9]{};
+        memcpy(name, sec->Name, 8);
+        if (strcmp(name, ".data") != 0) continue;
+
+        uintptr_t secStart = rbxDll + sec->VirtualAddress;
+        size_t secSize = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (secSize == 0 || secSize > 0x8000000) continue;
+
+        std::vector<uint8_t> buf(secSize);
+        if (!ReadRemote(hp, secStart, buf.data(), buf.size())) return false;
+
+        for (size_t off = 0; off + 8 <= buf.size(); off += 8) {
+            uint64_t val = 0;
+            memcpy(&val, buf.data() + off, 8);
+            if (val < 0x10000 || val > 0x7FFFFFFFFFFFULL) continue;
+
+            uintptr_t next = 0;
+            if (ValidateThreadNode(hp, (uintptr_t)val, rbxDll, next)) {
+                outMapAddr = secStart + off;
+                outHead = (uintptr_t)val;
+                ThreadNode n{};
+                ReadRemote(hp, outHead, &n, sizeof(n));
+                LogFmt(L"scan: candidate map @ 0x%016llX head=0x%016llX tid0=%u start0=0x%016llX",
+                       (unsigned long long)outMapAddr, (unsigned long long)outHead,
+                       n.tid, (unsigned long long)n.startAddress);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t startAddr, uintptr_t mapRva) {
+    uintptr_t rbxDll = GetRemoteModuleBase(pid, "RobloxPlayerBeta.dll");
+    if (!rbxDll) { LogBoth(L"Hyperion bypass: RobloxPlayerBeta.dll base not found"); return false; }
+
+    uintptr_t mapAddr = 0, head = 0;
+    bool found = false;
+
+    if (mapRva) {
+        mapAddr = rbxDll + mapRva;
+        if (ReadRemote(hp, mapAddr, &head, sizeof(head))) {
+            uintptr_t next = 0;
+            if (head == 0 || ValidateThreadNode(hp, head, rbxDll, next)) {
+                LogFmt(L"Hyperion map via RVA 0x%llX -> head=0x%016llX",
+                       (unsigned long long)mapRva, (unsigned long long)head);
+                found = true;
+            } else {
+                LogFmt(L"Hyperion map via RVA 0x%llX -> head=0x%016llX (invalid, ignored)",
+                       (unsigned long long)mapRva, (unsigned long long)head);
             }
         }
     }
 
-    // Alloca un nodo remoto per la nuova entry
-    uintptr_t node = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!node) {
-        LogBoth(L"Hyperion bypass: VirtualAllocEx node failed");
+    if (!found) {
+        LogBoth(L"Hyperion bypass: scanning .data for map");
+        if (FindHyperionThreadMap(hp, pid, mapAddr, head)) {
+            found = true;
+            LogFmt(L"Hyperion map via scan @ 0x%016llX -> head=0x%016llX",
+                   (unsigned long long)mapAddr, (unsigned long long)head);
+        }
+    }
+
+    if (!found) {
+        LogBoth(L"Hyperion bypass: thread map not found (RVA wrong and scan failed)");
         return false;
     }
 
-    // Layout entry documentato: { Next, Prev, ThreadId, TimeCreated, StartAddress }
-    struct ThreadNode {
-        uintptr_t next;
-        uintptr_t prev;
-        DWORD     tid;
-        DWORD     pad0;
-        uint64_t  timeCreated;
-        uintptr_t startAddress;
-        uintptr_t arg;
-    } n{};
+    uintptr_t node = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!node) { LogBoth(L"Hyperion bypass: VirtualAllocEx node failed"); return false; }
 
+    ThreadNode n{};
     n.next = head;
     n.prev = 0;
     n.tid = tid;
     n.timeCreated = GetTickCount64();
     n.startAddress = startAddr;
 
-    if (!WriteRemote(hp, node, &n, sizeof(n))) {
-        LogBoth(L"Hyperion bypass: write node failed");
-        return false;
-    }
-
+    if (!WriteRemote(hp, node, &n, sizeof(n))) { LogBoth(L"Hyperion bypass: write node failed"); return false; }
     if (head) {
-        uintptr_t prevFieldAddr = head + offsetof(ThreadNode, prev);
-        WriteRemote(hp, prevFieldAddr, &node, sizeof(node));
+        uintptr_t prevField = head + offsetof(ThreadNode, prev);
+        WriteRemote(hp, prevField, &node, sizeof(node));
     }
+    if (!WriteRemote(hp, mapAddr, &node, sizeof(node))) { LogBoth(L"Hyperion bypass: write map head failed"); return false; }
 
-    bool updated = false;
-    for (size_t off = 0; off <= 0x20; off += 8) {
-        uintptr_t cand = 0;
-        memcpy(&cand, hdr + off, sizeof(cand));
-        if (cand == head) {
-            if (WriteRemote(hp, mapAddr + off, &node, sizeof(node))) {
-                updated = true;
-                break;
-            }
-        }
-    }
-
-    if (!updated) {
-        updated = WriteRemote(hp, mapAddr, &node, sizeof(node));
-    }
-
-    LogFmt(L"Hyperion bypass: node @ 0x%016llX inserted (tid=%u, head=0x%016llX, updated=%d)",
-           (unsigned long long)node, tid, (unsigned long long)head, updated ? 1 : 0);
+    LogFmt(L"Hyperion bypass: node @ 0x%016llX inserted (tid=%u, head=0x%016llX, mapAddr=0x%016llX)",
+           (unsigned long long)node, tid, (unsigned long long)head, (unsigned long long)mapAddr);
     return true;
 }
 
@@ -538,17 +561,14 @@ static DWORD GetExportRva(const std::vector<uint8_t>& image, IMAGE_NT_HEADERS64*
     return 0;
 }
 
-static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t* label) {
+static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* param,
+                                      uintptr_t mapRva, const wchar_t* label) {
     DWORD tid = 0;
     HANDLE th = CreateSuspendedRemoteThread(hp, stub, param, tid);
-    if (!th) {
-        LogFmt(L"%ls: suspended thread creation failed", label);
-        return false;
-    }
+    if (!th) { LogFmt(L"%ls: suspended thread creation failed", label); return false; }
 
     LogFmt(L"%ls: suspended tid=%u — patching Hyperion map", label, tid);
-
-    InsertHyperionThreadMap(hp, pid, tid, (uintptr_t)stub);
+    InsertHyperionThreadMap(hp, pid, tid, (uintptr_t)stub, mapRva);
 
     ResumeThread(th);
     WaitForSingleObject(th, 2500);
@@ -557,23 +577,19 @@ static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* pa
     CloseHandle(th);
 
     LogFmt(L"%ls: resumed, exit=0x%08X", label, ec);
-
     return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
 }
 
-static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva) {
+static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva, uintptr_t mapRva) {
     void* stub = WriteStub(hp, entryRva);
-    if (!stub) {
-        LogBoth(L"stub alloc failed");
-        return false;
-    }
-    if (RunStubWithHyperionBypass(hp, pid, stub, base, L"entry")) return true;
+    if (!stub) { LogBoth(L"stub alloc failed"); return false; }
+    if (RunStubWithHyperionBypass(hp, pid, stub, base, mapRva, L"entry")) return true;
 
     if (initDllRva) {
         void* stub2 = WriteStubForExport(hp, initDllRva);
         if (stub2) {
             LogBoth(L"trying InitDll export directly (Hyperion bypass)");
-            if (RunStubWithHyperionBypass(hp, pid, stub2, base, L"InitDll")) return true;
+            if (RunStubWithHyperionBypass(hp, pid, stub2, base, mapRva, L"InitDll")) return true;
         } else {
             LogBoth(L"InitDll stub alloc failed");
         }
@@ -581,6 +597,48 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, D
         LogBoth(L"no InitDll export — skipping direct call");
     }
     return false;
+}
+
+/* ---------- fetch HyperionThreadMapRva da offsets.json ---------- */
+
+static std::string FetchString(const std::string& url) {
+    HINTERNET net = InternetOpenA("launcher", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!net) return {};
+    HINTERNET req = InternetOpenUrlA(net, url.c_str(), nullptr, 0, INTERNET_FLAG_RELOAD, 0);
+    if (!req) { InternetCloseHandle(net); return {}; }
+    std::string out;
+    char buf[4096];
+    DWORD read = 0;
+    while (InternetReadFile(req, buf, sizeof(buf), &read) && read) out.append(buf, read);
+    InternetCloseHandle(req);
+    InternetCloseHandle(net);
+    return out;
+}
+
+static std::string GetJsonField(const std::string& json, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    auto p = json.find(needle);
+    if (p == std::string::npos) return {};
+    p = json.find(':', p + needle.size());
+    if (p == std::string::npos) return {};
+    p = json.find('"', p + 1);
+    if (p == std::string::npos) return {};
+    auto q = json.find('"', p + 1);
+    if (q == std::string::npos) return {};
+    return json.substr(p + 1, q - p - 1);
+}
+
+static uintptr_t ParseHexStr(const std::string& s) {
+    if (s.empty()) return 0;
+    return static_cast<uintptr_t>(std::strtoull(s.c_str(), nullptr, 16));
+}
+
+static uintptr_t FetchHyperionMapRva() {
+    const std::string url =
+        "https://raw.githubusercontent.com/cacloemanuele-lang/executor-idk-name/refs/heads/main/offsets/offsets.json";
+    std::string body = FetchString(url);
+    if (body.empty()) return 0;
+    return ParseHexStr(GetJsonField(body, "HyperionThreadMapRva"));
 }
 
 static bool MapDll(DWORD pid, const std::wstring& path) {
@@ -669,7 +727,9 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
     }
 
     LogBoth(L"Image written — DllMain");
-    bool ok = RunDllMainRemote(hp, pid, remote, entry, initDllRva);
+    uintptr_t mapRva = FetchHyperionMapRva();
+    LogFmt(L"HyperionThreadMapRva from offsets.json = 0x%llX", (unsigned long long)mapRva);
+    bool ok = RunDllMainRemote(hp, pid, remote, entry, initDllRva, mapRva);
     CloseHandle(hp);
     return ok;
 }
@@ -771,24 +831,12 @@ static bool PingBridge() {
 static bool PostScript(const std::string& script) {
     HANDLE h = OpenPipe(2000);
     if (h == INVALID_HANDLE_VALUE) return false;
-    if (!WriteExact(h, "EXEC", 4)) {
-        CloseHandle(h);
-        return false;
-    }
+    if (!WriteExact(h, "EXEC", 4)) { CloseHandle(h); return false; }
     uint32_t len = (uint32_t)script.size();
-    if (!WriteExact(h, &len, 4)) {
-        CloseHandle(h);
-        return false;
-    }
-    if (len && !WriteExact(h, script.data(), len)) {
-        CloseHandle(h);
-        return false;
-    }
+    if (!WriteExact(h, &len, 4)) { CloseHandle(h); return false; }
+    if (len && !WriteExact(h, script.data(), len)) { CloseHandle(h); return false; }
     char tag[4]{};
-    if (!ReadExact(h, tag, 4)) {
-        CloseHandle(h);
-        return false;
-    }
+    if (!ReadExact(h, tag, 4)) { CloseHandle(h); return false; }
     uint32_t ol = 0;
     ReadExact(h, &ol, 4);
     if (ol > 0 && ol < 4 * 1024 * 1024) {

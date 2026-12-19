@@ -13,6 +13,19 @@ static LuauApi g_api{};
 
 extern void StartHttpBridge();
 
+static void DllLog(const char* s) {
+    wchar_t p[MAX_PATH];
+    GetTempPathW(MAX_PATH, p);
+    lstrcatW(p, L"tracker_dll_log.txt");
+    HANDLE h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(h, s, (DWORD)strlen(s), &w, nullptr);
+    WriteFile(h, "\r\n", 2, &w, nullptr);
+    CloseHandle(h);
+}
+
 static bool SafeReadPtr(uintptr_t addr, void*& out) {
     out = nullptr;
     if (addr < 0x10000) return false;
@@ -65,7 +78,6 @@ static void* ResolveState(const Offsets& o) {
     if (!o.DataModel || !SafeReadPtr(reinterpret_cast<uintptr_t>(fake) + o.DataModel, dm) || !dm)
         return nullptr;
 
-    // Legge PlaceId da DataModel (offset 0x1a8 dal dump per version-43c2aca1168645f1)
     int64_t placeId = 0;
     SIZE_T pb = 0;
     if (ReadProcessMemory(GetCurrentProcess(),
@@ -79,7 +91,6 @@ static void* ResolveState(const Offsets& o) {
         SafeReadPtr(reinterpret_cast<uintptr_t>(dm) + o.ScriptContext, sc);
     }
     if (!sc) {
-        // Auto-scan DataModel -> ScriptContext
         for (uintptr_t off = 0x200; off <= 0x600; off += 8) {
             void* cand = nullptr;
             if (!SafeReadPtr(reinterpret_cast<uintptr_t>(dm) + off, cand) || !cand)
@@ -102,7 +113,6 @@ static void* ResolveState(const Offsets& o) {
         SafeReadPtr(reinterpret_cast<uintptr_t>(sc) + o.LuaState, state);
     }
     if (!state) {
-        // Auto-scan ScriptContext -> lua_State
         for (uintptr_t off = 0x100; off <= 0x600; off += 8) {
             void* cand = nullptr;
             void* g = nullptr;
@@ -137,30 +147,50 @@ void ExecuteScriptOnState(void* state, const std::string& script,
     }
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
-    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+static BOOL WINAPI InitDllInternal(HMODULE hModule) {
+    DllLog("InitDllInternal entered");
     DisableThreadLibraryCalls(hModule);
     g_hModule = hModule;
 
     HMODULE roblox = GetModuleHandleW(L"RobloxPlayerBeta.exe");
+    DllLog(roblox ? "roblox found" : "roblox NOT found");
     if (!roblox) return FALSE;
 
+    DllLog("before std::thread");
     std::thread([]() {
+        DllLog("thread started");
         HMODULE rb = GetModuleHandleW(L"RobloxPlayerBeta.exe");
         Offsets off = LoadOffsets();
+        DllLog("offsets loaded");
 
         if (rb) {
             ResolveLuauApiBySignature(rb, off, g_api);
         }
+        DllLog("luau api resolved");
 
         for (int i = 0; i < 60; ++i) {
             g_state = ResolveState(off);
             if (g_state) break;
             Sleep(1000);
         }
+        DllLog(g_state ? "state found" : "state NOT found");
 
         StartHttpBridge();
+        DllLog("bridge started");
     }).detach();
 
+    DllLog("after std::thread — returning TRUE");
     return TRUE;
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI InitDll(HMODULE hModule) {
+    DllLog("InitDll export called");
+    return InitDllInternal(hModule);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+    DllLog("DllMain entered");
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    DllLog("process attach");
+    return InitDllInternal(hModule);
 }

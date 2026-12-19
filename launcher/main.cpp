@@ -10,6 +10,7 @@
 #include <fstream>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <atomic>
 
@@ -174,7 +175,7 @@ static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
 }
 
 static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
-    HANDLE snap = CreateToolhelp32Snapshot(THCS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     MODULEENTRY32W me{ sizeof(me) };
     uintptr_t base = 0;
@@ -245,7 +246,6 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
 
     if (rva == 0) return 0;
 
-    // Forwarder: RVA cade dentro la export directory
     if (rva >= expDir.VirtualAddress && rva < expDir.VirtualAddress + expDir.Size) {
         char fwd[256]{};
         if (!ReadRemote(hp, moduleBase + rva, fwd, sizeof(fwd) - 1)) return 0;
@@ -738,7 +738,7 @@ static void AttachWorker() {
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
-/* ---------- GUI (invariata) ---------- */
+/* ---------- GUI ---------- */
 
 static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
     HBRUSH old = (HBRUSH)SelectObject(hdc, br);

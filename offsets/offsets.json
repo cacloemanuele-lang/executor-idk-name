@@ -1,9 +1,10 @@
 {
   "version": "c1f9d027352b4852",
-  "FakeDataModel": "0x93805b8",
-  "DataModel": "0x1c0",
+  "FakeDataModel": "0x93ead30",
+  "DataModel": "0x1f8",
   "ScriptContext": "0x0",
   "LuaState": "0x0",
   "LuauLoadSig": "",
-  "LuaPcallSig": ""
+  "LuaPcallSig": "",
+  "HyperionThreadMapRva": "0x0"
 }

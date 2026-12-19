@@ -1,7 +1,7 @@
 #include <Windows.h>
 #include <string>
 #include <vector>
-#include <thread>
+#include <cstring>
 #include "luau_api.hpp"
 #include "offsets.hpp"
 
@@ -147,6 +147,29 @@ void ExecuteScriptOnState(void* state, const std::string& script,
     }
 }
 
+static DWORD WINAPI WorkerThread(LPVOID) {
+    DllLog("thread started");
+    HMODULE rb = GetModuleHandleW(L"RobloxPlayerBeta.exe");
+    Offsets off = LoadOffsets();
+    DllLog("offsets loaded");
+
+    if (rb) {
+        ResolveLuauApiBySignature(rb, off, g_api);
+    }
+    DllLog("luau api resolved");
+
+    for (int i = 0; i < 60; ++i) {
+        g_state = ResolveState(off);
+        if (g_state) break;
+        Sleep(1000);
+    }
+    DllLog(g_state ? "state found" : "state NOT found");
+
+    StartHttpBridge();
+    DllLog("bridge started");
+    return 0;
+}
+
 static BOOL WINAPI InitDllInternal(HMODULE hModule) {
     DllLog("InitDllInternal entered");
     DisableThreadLibraryCalls(hModule);
@@ -156,30 +179,12 @@ static BOOL WINAPI InitDllInternal(HMODULE hModule) {
     DllLog(roblox ? "roblox found" : "roblox NOT found");
     if (!roblox) return FALSE;
 
-    DllLog("before std::thread");
-    std::thread([]() {
-        DllLog("thread started");
-        HMODULE rb = GetModuleHandleW(L"RobloxPlayerBeta.exe");
-        Offsets off = LoadOffsets();
-        DllLog("offsets loaded");
+    DllLog("before CreateThread");
+    HANDLE th = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+    DllLog(th ? "CreateThread ok" : "CreateThread failed");
+    if (th) CloseHandle(th);
 
-        if (rb) {
-            ResolveLuauApiBySignature(rb, off, g_api);
-        }
-        DllLog("luau api resolved");
-
-        for (int i = 0; i < 60; ++i) {
-            g_state = ResolveState(off);
-            if (g_state) break;
-            Sleep(1000);
-        }
-        DllLog(g_state ? "state found" : "state NOT found");
-
-        StartHttpBridge();
-        DllLog("bridge started");
-    }).detach();
-
-    DllLog("after std::thread — returning TRUE");
+    DllLog("after CreateThread — returning TRUE");
     return TRUE;
 }
 

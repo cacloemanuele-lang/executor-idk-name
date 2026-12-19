@@ -203,11 +203,11 @@ static void* WriteStub(HANDLE hp, DWORD entryRva) {
 }
 
 /* Stub per chiamare un export con firma BOOL WINAPI InitDll(HMODULE).
-   RCX = hModule (già in RCX dall'argomento), aggiunge base (imm32) e chiama. */
+   RCX = hModule, aggiunge base (imm32) e chiama. */
 static void* WriteStubForExport(HANDLE hp, DWORD exportRva) {
     uint8_t stub[] = {
-        0x48, 0x89, 0xC8,                          // mov rax, rcx (hModule)
-        0x48, 0x05, 0, 0, 0, 0,                    // add rax, imm32 (RVA export)
+        0x48, 0x89, 0xC8,                          // mov rax, rcx
+        0x48, 0x05, 0, 0, 0, 0,                    // add rax, imm32
         0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
         0xFF, 0xD0,                                // call rax
         0x48, 0x83, 0xC4, 0x28,                    // add rsp, 0x28
@@ -273,6 +273,7 @@ static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t
         if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
     }
 
+    // APC: accodato ma non verificabile (thread Roblox non alertable).
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te{ sizeof(te) };
     int q = 0;
@@ -287,9 +288,9 @@ static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t
         CloseHandle(snap);
     }
     wchar_t b[128];
-    wsprintfW(b, L"%s APC queued=%d (no hijack)", label, q);
+    wsprintfW(b, L"%s APC queued=%d (no hijack, non verificato)", label, q);
     LogBoth(b);
-    return q > 0;
+    return false; // non considerare l'APC un successo: così si prova InitDll
 }
 
 static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva) {

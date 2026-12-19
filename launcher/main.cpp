@@ -9,6 +9,7 @@
 #include <vector>
 #include <fstream>
 #include <cstring>
+#include <cstdio>
 #include <thread>
 #include <atomic>
 
@@ -54,11 +55,10 @@ static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
-static int g_view = 0; // 0 editor, 1 console, 2 theme
+static int g_view = 0;
 static int g_pillOk = 0;
-static int g_theme = 0; // 0 night, 1 violet, 2 ocean
+static int g_theme = 0;
 
-/* Palette — match trackerexecutor.netlify.app */
 static const COLORREF C_BG     = RGB(10, 8, 16);
 static const COLORREF C_SIDE   = RGB(11, 9, 18);
 static const COLORREF C_PANEL  = RGB(16, 13, 26);
@@ -166,23 +166,125 @@ static void ApplyRelocs(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, uin
     }
 }
 
-static void ResolveImports(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt) {
+/* ---------- remote import resolution ---------- */
+
+static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
+    SIZE_T read = 0;
+    return ReadProcessMemory(hp, (LPCVOID)addr, buf, size, &read) && read == size;
+}
+
+static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32W me{ sizeof(me) };
+    uintptr_t base = 0;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            char name[MAX_PATH];
+            WideCharToMultiByte(CP_ACP, 0, me.szModule, -1, name, MAX_PATH, nullptr, nullptr);
+            if (_stricmp(name, dllName) == 0) {
+                base = (uintptr_t)me.modBaseAddr;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+static uintptr_t ResolveRemoteExportByName(HANDLE hp, uintptr_t moduleBase, const char* funcName) {
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadRemote(hp, moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemote(hp, moduleBase + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
+    auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress) return 0;
+    IMAGE_EXPORT_DIRECTORY exp{};
+    if (!ReadRemote(hp, moduleBase + expDir.VirtualAddress, &exp, sizeof(exp))) return 0;
+    std::vector<DWORD> names(exp.NumberOfNames);
+    if (!ReadRemote(hp, moduleBase + exp.AddressOfNames, names.data(), names.size() * sizeof(DWORD))) return 0;
+    std::vector<WORD> ordinals(exp.NumberOfNames);
+    if (!ReadRemote(hp, moduleBase + exp.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) return 0;
+    std::vector<DWORD> funcs(exp.NumberOfFunctions);
+    if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions, funcs.data(), funcs.size() * sizeof(DWORD))) return 0;
+
+    for (DWORD i = 0; i < exp.NumberOfNames; i++) {
+        char name[256];
+        if (!ReadRemote(hp, moduleBase + names[i], name, sizeof(name))) continue;
+        if (strcmp(name, funcName) == 0) {
+            WORD ord = ordinals[i];
+            DWORD rva = funcs[ord];
+            return moduleBase + rva;
+        }
+    }
+    return 0;
+}
+
+static uintptr_t ResolveRemoteExportByOrdinal(HANDLE hp, uintptr_t moduleBase, WORD ordinal) {
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadRemote(hp, moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemote(hp, moduleBase + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
+    auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!expDir.VirtualAddress) return 0;
+    IMAGE_EXPORT_DIRECTORY exp{};
+    if (!ReadRemote(hp, moduleBase + expDir.VirtualAddress, &exp, sizeof(exp))) return 0;
+    if (ordinal < exp.Base || ordinal >= exp.Base + exp.NumberOfFunctions) return 0;
+    DWORD rva = 0;
+    if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + (ordinal - exp.Base) * sizeof(DWORD), &rva, sizeof(rva))) return 0;
+    return moduleBase + rva;
+}
+
+static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, HANDLE hp, DWORD pid) {
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
     auto* imp = (IMAGE_IMPORT_DESCRIPTOR*)(image.data() + dir.VirtualAddress);
     for (; imp->Name; ++imp) {
-        HMODULE mod = LoadLibraryA((char*)(image.data() + imp->Name));
-        if (!mod) continue;
+        const char* dllName = (const char*)(image.data() + imp->Name);
+
+        HMODULE localMod = LoadLibraryA(dllName);
+        if (!localMod) {
+            wchar_t b[128];
+            wsprintfW(b, L"local LoadLibraryA fail: %S", dllName);
+            LogBoth(b);
+            continue;
+        }
+        char path[MAX_PATH];
+        GetModuleFileNameA(localMod, path, MAX_PATH);
+        const char* baseName = strrchr(path, '\\');
+        if (baseName) baseName++; else baseName = path;
+
+        uintptr_t remoteBase = GetRemoteModuleBase(pid, baseName);
+        if (!remoteBase) {
+            wchar_t b[128];
+            wsprintfW(b, L"remote module not found: %S", baseName);
+            LogBoth(b);
+            continue;
+        }
+
         auto* thunk = (IMAGE_THUNK_DATA64*)(image.data() +
             (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
         auto* iat = (IMAGE_THUNK_DATA64*)(image.data() + imp->FirstThunk);
         for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal))
-                iat->u1.Function = (uintptr_t)GetProcAddress(mod, (LPCSTR)(thunk->u1.Ordinal & 0xFFFF));
-            else {
+            uintptr_t addr = 0;
+            if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
+                WORD ord = (WORD)(thunk->u1.Ordinal & 0xFFFF);
+                addr = ResolveRemoteExportByOrdinal(hp, remoteBase, ord);
+                if (!addr) {
+                    wchar_t b[128];
+                    wsprintfW(b, L"ordinal not found: %S!%u", baseName, (unsigned)ord);
+                    LogBoth(b);
+                }
+            } else {
                 auto* ib = (IMAGE_IMPORT_BY_NAME*)(image.data() + thunk->u1.AddressOfData);
-                iat->u1.Function = (uintptr_t)GetProcAddress(mod, (LPCSTR)ib->Name);
+                addr = ResolveRemoteExportByName(hp, remoteBase, (const char*)ib->Name);
+                if (!addr) {
+                    wchar_t b[256];
+                    wsprintfW(b, L"export not found: %S!%S", baseName, (const char*)ib->Name);
+                    LogBoth(b);
+                }
             }
+            iat->u1.Function = addr;
         }
     }
 }
@@ -202,16 +304,14 @@ static void* WriteStub(HANDLE hp, DWORD entryRva) {
     return m;
 }
 
-/* Stub per chiamare un export con firma BOOL WINAPI InitDll(HMODULE).
-   RCX = hModule, aggiunge base (imm32) e chiama. */
 static void* WriteStubForExport(HANDLE hp, DWORD exportRva) {
     uint8_t stub[] = {
-        0x48, 0x89, 0xC8,                          // mov rax, rcx
-        0x48, 0x05, 0, 0, 0, 0,                    // add rax, imm32
-        0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
-        0xFF, 0xD0,                                // call rax
-        0x48, 0x83, 0xC4, 0x28,                    // add rsp, 0x28
-        0xC3                                       // ret
+        0x48, 0x89, 0xC8,
+        0x48, 0x05, 0, 0, 0, 0,
+        0x48, 0x83, 0xEC, 0x28,
+        0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x28,
+        0xC3
     };
     memcpy(stub + 5, &exportRva, 4);
     void* m = VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -273,7 +373,6 @@ static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t
         if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
     }
 
-    // APC: accodato ma non verificabile (thread Roblox non alertable).
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te{ sizeof(te) };
     int q = 0;
@@ -290,7 +389,7 @@ static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t
     wchar_t b[128];
     wsprintfW(b, L"%s APC queued=%d (no hijack, non verificato)", label, q);
     LogBoth(b);
-    return false; // non considerare l'APC un successo: così si prova InitDll
+    return false;
 }
 
 static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva) {
@@ -373,7 +472,7 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
             memcpy(mapped.data() + sec->VirtualAddress, bytes.data() + sec->PointerToRawData, sec->SizeOfRawData);
     }
     ApplyRelocs(mapped, nt, (uintptr_t)remote);
-    ResolveImports(mapped, nt);
+    ResolveImportsRemote(mapped, nt, hp, pid);
 
     DWORD initDllRva = GetExportRva(mapped, nt, "InitDll");
     if (initDllRva) {
@@ -598,6 +697,7 @@ static void AttachWorker() {
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
+/* ---------- GUI (invariata) ---------- */
 
 static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
     HBRUSH old = (HBRUSH)SelectObject(hdc, br);
@@ -611,13 +711,13 @@ static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
 
 static void ApplyTheme(int t) {
     g_theme = t;
-    if (t == 1) { // violet
+    if (t == 1) {
         C_ACCENT = RGB(232, 121, 249);
         C_ACC2   = RGB(240, 171, 252);
-    } else if (t == 2) { // ocean
+    } else if (t == 2) {
         C_ACCENT = RGB(56, 189, 248);
         C_ACC2   = RGB(125, 211, 252);
-    } else { // night
+    } else {
         C_ACCENT = RGB(167, 139, 250);
         C_ACC2   = RGB(196, 181, 253);
     }
@@ -936,39 +1036,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == ID_NAV_EDITOR) {
-            g_view = 0;
-            Layout(hwnd);
-            UIStatus(L"Editor");
-            return 0;
-        }
-        if (id == ID_NAV_CONSOLE) {
-            g_view = 1;
-            Layout(hwnd);
-            UIStatus(L"Console");
-            return 0;
-        }
-        if (id == ID_NAV_THEME) {
-            g_view = 2;
-            Layout(hwnd);
-            UIStatus(L"Theme");
-            return 0;
-        }
-        if (id == ID_THEME_NIGHT) {
-            ApplyTheme(0);
-            UIStatus(L"Theme · Night");
-            return 0;
-        }
-        if (id == ID_THEME_VIOLET) {
-            ApplyTheme(1);
-            UIStatus(L"Theme · Violet");
-            return 0;
-        }
-        if (id == ID_THEME_OCEAN) {
-            ApplyTheme(2);
-            UIStatus(L"Theme · Ocean");
-            return 0;
-        }
+        if (id == ID_NAV_EDITOR) { g_view = 0; Layout(hwnd); UIStatus(L"Editor"); return 0; }
+        if (id == ID_NAV_CONSOLE) { g_view = 1; Layout(hwnd); UIStatus(L"Console"); return 0; }
+        if (id == ID_NAV_THEME) { g_view = 2; Layout(hwnd); UIStatus(L"Theme"); return 0; }
+        if (id == ID_THEME_NIGHT) { ApplyTheme(0); UIStatus(L"Theme · Night"); return 0; }
+        if (id == ID_THEME_VIOLET) { ApplyTheme(1); UIStatus(L"Theme · Violet"); return 0; }
+        if (id == ID_THEME_OCEAN) { ApplyTheme(2); UIStatus(L"Theme · Ocean"); return 0; }
         if (id == ID_ATTACH) {
             if (g_busy.exchange(true)) return 0;
             EnableWindow(g_btnAttach, FALSE);
@@ -1003,18 +1076,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = (HDC)wp;
         HWND ctrl = (HWND)lp;
         SetBkMode(hdc, TRANSPARENT);
-        if (ctrl == g_pill && g_pillOk) {
-            SetTextColor(hdc, C_OK);
-        } else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status ||
-                   ctrl == g_lblThemeDesc || ctrl == g_lblThemeHint) {
-            SetTextColor(hdc, C_MUTED);
-        } else {
-            SetTextColor(hdc, C_TEXT);
-        }
+        if (ctrl == g_pill && g_pillOk) SetTextColor(hdc, C_OK);
+        else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status ||
+                 ctrl == g_lblThemeDesc || ctrl == g_lblThemeHint) SetTextColor(hdc, C_MUTED);
+        else SetTextColor(hdc, C_TEXT);
         POINT pt{};
         MapWindowPoints(ctrl, hwnd, &pt, 1);
-        if (pt.x < 196)
-            return (LRESULT)g_brSide;
+        if (pt.x < 196) return (LRESULT)g_brSide;
         return (LRESULT)g_brBg;
     }
     case WM_CTLCOLOREDIT: {

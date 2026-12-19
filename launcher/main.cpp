@@ -401,8 +401,17 @@ static PFN_NtQueryInformationThread GetNtQueryInformationThread() {
     return fn;
 }
 
+// Drop-in replacement for HijackThreadToInitDll in launcher/main.cpp
+// Fixes that make Roblox die:
+//  1) RWX stub page (Hyperion loves killing those)
+//  2) RSP not 16-byte call-aligned
+//  3) jmp $ burns a game thread; race on Suspend/restore
+//  4) first thread in snapshot is often the main/render thread
+//  5) freeing stub while RIP still inside it
+
 static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD initDllRva) {
-    uintptr_t exeBase = 0; size_t exeSize = 0;
+    uintptr_t exeBase = 0;
+    size_t exeSize = 0;
     if (!GetRemoteModuleInfo(pid, "RobloxPlayerBeta.exe", exeBase, exeSize)) {
         LogBoth(L"Hijack: cannot find RobloxPlayerBeta.exe");
         return false;
@@ -414,15 +423,19 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
         return false;
     }
 
-    HANDLE hThread = nullptr;
-    DWORD chosenTid = 0;
-    uint64_t chosenStart = 0;
+    struct Candidate {
+        DWORD tid;
+        uint64_t start;
+        HANDLE handle;
+    };
+    std::vector<Candidate> cands;
 
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, pid);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         LogBoth(L"Hijack: CreateToolhelp32Snapshot failed");
         return false;
     }
+
     THREADENTRY32 te{ sizeof(te) };
     if (Thread32First(snap, &te)) {
         do {
@@ -434,27 +447,47 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
             if (!th) continue;
 
             uint64_t startAddr = 0;
-            NTSTATUS st = ntQuery(th, 9 /*ThreadQuerySetWin32StartAddress*/, &startAddr, sizeof(startAddr), nullptr);
+            NTSTATUS st = ntQuery(
+                th, 9 /* ThreadQuerySetWin32StartAddress */,
+                &startAddr, sizeof(startAddr), nullptr);
+
+            // Prefer threads whose start is inside the game module.
             if (st >= 0 && startAddr >= exeBase && startAddr < exeBase + exeSize) {
-                hThread = th;
-                chosenTid = te.th32ThreadID;
-                chosenStart = startAddr;
-                break;
+                cands.push_back({ te.th32ThreadID, startAddr, th });
+            } else {
+                CloseHandle(th);
             }
-            CloseHandle(th);
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
 
-    if (!hThread) {
+    if (cands.empty()) {
         LogBoth(L"Hijack: no thread with StartAddress in RobloxPlayerBeta.exe");
         return false;
     }
-    LogFmt(L"Hijack: chosen tid=%u start=0x%016llX", chosenTid, (unsigned long long)chosenStart);
 
-    uintptr_t stub = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    uintptr_t newStack = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    uintptr_t signalPage = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // Skip the first candidate when possible — often main/render.
+    // Prefer a later worker-like thread.
+    size_t pick = cands.size() > 1 ? 1 : 0;
+    // Close unused handles
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (i != pick) CloseHandle(cands[i].handle);
+    }
+    HANDLE hThread = cands[pick].handle;
+    DWORD chosenTid = cands[pick].tid;
+    uint64_t chosenStart = cands[pick].start;
+    LogFmt(L"Hijack: chosen tid=%u start=0x%016llX (cand %u/%u)",
+           chosenTid, (unsigned long long)chosenStart,
+           (unsigned)pick + 1, (unsigned)cands.size());
+
+    // Allocate RW first, then flip stub to RX (avoid RWX private).
+    uintptr_t stub = (uintptr_t)VirtualAllocEx(
+        hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uintptr_t newStack = (uintptr_t)VirtualAllocEx(
+        hp, nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uintptr_t signalPage = (uintptr_t)VirtualAllocEx(
+        hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
     if (!stub || !newStack || !signalPage) {
         LogBoth(L"Hijack: VirtualAllocEx failed");
         if (stub) VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
@@ -463,37 +496,43 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
         CloseHandle(hThread);
         return false;
     }
+
     uint8_t zero = 0;
     WriteRemote(hp, signalPage, &zero, 1);
 
+    // Shellcode:
+    //   sub  rsp, 28h
+    //   mov  rcx, dllBase
+    //   mov  rax, InitDll
+    //   call rax
+    //   mov  rax, signalPage
+    //   mov  byte ptr [rax], 1
+    // .spin:
+    //   pause
+    //   jmp  .spin
     uint8_t code[64] = {};
     uint8_t* p = code;
 
-    // sub rsp, 0x28
-    *p++ = 0x48; *p++ = 0x83; *p++ = 0xEC; *p++ = 0x28;
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xEC; *p++ = 0x28; // sub rsp, 0x28
 
-    // mov rcx, dllBase
-    *p++ = 0x48; *p++ = 0xB9;
+    *p++ = 0x48; *p++ = 0xB9;                               // mov rcx, imm64
     memcpy(p, &dllBase, 8); p += 8;
 
-    // mov rax, dllBase + initDllRva
     uint64_t initDllAddr = (uint64_t)dllBase + initDllRva;
-    *p++ = 0x48; *p++ = 0xB8;
+    *p++ = 0x48; *p++ = 0xB8;                               // mov rax, imm64
     memcpy(p, &initDllAddr, 8); p += 8;
 
-    // call rax
-    *p++ = 0xFF; *p++ = 0xD0;
+    *p++ = 0xFF; *p++ = 0xD0;                               // call rax
 
-    // mov rax, signalPage
-    *p++ = 0x48; *p++ = 0xB8;
+    *p++ = 0x48; *p++ = 0xB8;                               // mov rax, signalPage
     uint64_t sp = signalPage;
     memcpy(p, &sp, 8); p += 8;
 
-    // mov byte ptr [rax], 1
-    *p++ = 0xC6; *p++ = 0x00; *p++ = 0x01;
+    *p++ = 0xC6; *p++ = 0x00; *p++ = 0x01;                   // mov byte [rax], 1
 
-    // jmp $
-    *p++ = 0xEB; *p++ = 0xFE;
+    // soft spin (pause; jmp $-3)
+    *p++ = 0xF3; *p++ = 0x90;                               // pause
+    *p++ = 0xEB; *p++ = 0xFC;                               // jmp back to pause
 
     if (!WriteRemote(hp, stub, code, (size_t)(p - code))) {
         LogBoth(L"Hijack: write stub failed");
@@ -503,6 +542,9 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
         CloseHandle(hThread);
         return false;
     }
+
+    DWORD oldProt = 0;
+    VirtualProtectEx(hp, (void*)stub, 0x1000, PAGE_EXECUTE_READ, &oldProt);
 
     if (SuspendThread(hThread) == (DWORD)-1) {
         LogBoth(L"Hijack: SuspendThread failed");
@@ -514,7 +556,7 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
     }
 
     CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_ALL;
+    ctx.ContextFlags = CONTEXT_FULL;
     if (!GetThreadContext(hThread, &ctx)) {
         LogBoth(L"Hijack: GetThreadContext failed");
         ResumeThread(hThread);
@@ -527,8 +569,13 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
 
     CONTEXT origCtx = ctx;
 
+    // x64: before CALL, RSP % 16 must be 8 after the return address is pushed.
+    // We set RSP 16-aligned, then shellcode does sub rsp,0x28 -> aligned for call.
+    uint64_t rsp = (uint64_t)(newStack + 0x10000);
+    rsp &= ~0xFull;          // align 16
+    rsp -= 8;                // so CALL leaves 16-aligned frame
     ctx.Rip = stub;
-    ctx.Rsp = newStack + 0x10000 - 0x100;
+    ctx.Rsp = rsp;
     ctx.Rcx = dllBase;
 
     if (!SetThreadContext(hThread, &ctx)) {
@@ -547,14 +594,39 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
     for (int i = 0; i < 500; ++i) {
         uint8_t val = 0;
         ReadRemote(hp, signalPage, &val, 1);
-        if (val == 1) { signaled = true; break; }
+        if (val == 1) {
+            signaled = true;
+            break;
+        }
         Sleep(10);
     }
 
-    SuspendThread(hThread);
-    SetThreadContext(hThread, &origCtx);
+    // Let InitDll / CreateThread finish before ripping the context back.
+    Sleep(50);
+
+    // Suspend may need a few tries if the thread is in a syscall.
+    for (int i = 0; i < 20; ++i) {
+        if (SuspendThread(hThread) != (DWORD)-1) break;
+        Sleep(5);
+    }
+
+    // Only restore if RIP is still inside our stub page (safety).
+    CONTEXT now{};
+    now.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(hThread, &now)) {
+        if (now.Rip >= stub && now.Rip < stub + 0x1000) {
+            SetThreadContext(hThread, &origCtx);
+            LogBoth(L"Hijack: context restored");
+        } else {
+            LogFmt(L"Hijack: RIP left stub (0x%016llX) — not restoring",
+                   (unsigned long long)now.Rip);
+        }
+    }
+
     ResumeThread(hThread);
 
+    // Free after resume so we never free under RIP.
+    Sleep(20);
     VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
     VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
     VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);

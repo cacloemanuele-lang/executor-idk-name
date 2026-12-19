@@ -4,6 +4,7 @@
 #include <cstring>
 #include "luau_api.hpp"
 #include "offsets.hpp"
+#include "branding.hpp"
 
 HMODULE g_hModule = nullptr;
 int g_placeId = 0;
@@ -16,7 +17,7 @@ extern void StartHttpBridge();
 static void DllLog(const char* s) {
     wchar_t p[MAX_PATH];
     GetTempPathW(MAX_PATH, p);
-    lstrcatW(p, L"tracker_dll_log.txt");
+    lstrcatW(p, ASTRIX_DLL_LOG);
     HANDLE h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -115,18 +116,16 @@ void ExecuteScriptOnState(void* state, const std::string& script,
                           std::vector<std::string>& output, std::string& error) {
     auto L = reinterpret_cast<lua_State*>(state);
     if (!L || !g_api.luau_load || !g_api.resume) {
-        error = "Luau API non risolta (luau_load/lua_resume mancanti)";
+        error = "luau api missing";
         return;
     }
 
-    // luau_load(L, chunkname, data, size, env)
-    if (g_api.luau_load(L, "=executor", script.c_str(), script.size(), 0) != 0) {
+    if (g_api.luau_load(L, ASTRIX_CHUNK_NAME, script.c_str(), script.size(), 0) != 0) {
         const char* e = g_api.tolstring ? g_api.tolstring(L, -1, nullptr) : nullptr;
         error = e ? e : "compile error";
         return;
     }
 
-    // lua_resume(L, nullptr, 0) — Luau: 3 argomenti
     if (g_api.resume(L, nullptr, 0) != 0) {
         const char* e = g_api.tolstring ? g_api.tolstring(L, -1, nullptr) : nullptr;
         error = e ? e : "runtime error";

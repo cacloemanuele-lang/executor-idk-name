@@ -55,7 +55,7 @@ Offsets LoadOffsets() {
 
     // Sostituisci <tuonome>/<repo> con il tuo username e nome repo GitHub
     const std::string url =
-        "https://raw.githubusercontent.com/cacloemanuele-lang/Tracker-executor/refs/heads/main/offsets/offsets.json";
+        "https://raw.githubusercontent.com/cacloemanuele-lang/executor-idk-name/refs/heads/main/offsets/offsets.json";
 
     std::string body = Fetch(url);
     if (body.empty()) return o;

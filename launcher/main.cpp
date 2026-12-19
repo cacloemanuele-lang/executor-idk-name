@@ -5,7 +5,6 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
-#include <wininet.h>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -22,10 +21,16 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "msimg32.lib")
-#pragma comment(lib, "wininet.lib")
 
 #ifndef NTSTATUS
 typedef LONG NTSTATUS;
+#endif
+
+#ifndef SEC_IMAGE
+#define SEC_IMAGE 0x01000000
+#endif
+#ifndef SECTION_ALL_ACCESS
+#define SECTION_ALL_ACCESS 0xF001F
 #endif
 
 static HINSTANCE g_hInst = nullptr;
@@ -90,10 +95,6 @@ static const COLORREF C_ONACC  = RGB(10, 8, 18);
 #define WM_STATUS (WM_APP + 22)
 #define WM_DONE (WM_APP + 20)
 #define WM_PILL (WM_APP + 23)
-
-#ifndef THREAD_CREATE_FLAGS_CREATE_SUSPENDED
-#define THREAD_CREATE_FLAGS_CREATE_SUSPENDED 0x00000001
-#endif
 
 static wchar_t* WDup(const wchar_t* s) {
     size_t n = wcslen(s) + 1;
@@ -160,40 +161,22 @@ static std::vector<uint8_t> ReadFileBytes(const wchar_t* path) {
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
 }
 
-static void ApplyRelocs(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, uintptr_t newBase) {
-    auto delta = (intptr_t)(newBase - nt->OptionalHeader.ImageBase);
-    if (!delta) return;
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-    if (!dir.VirtualAddress || !dir.Size) return;
-    auto* rel = (IMAGE_BASE_RELOCATION*)(image.data() + dir.VirtualAddress);
-    auto* end = (IMAGE_BASE_RELOCATION*)((uint8_t*)rel + dir.Size);
-    while (rel < end && rel->SizeOfBlock) {
-        DWORD count = (rel->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
-        auto* list = (WORD*)(rel + 1);
-        for (DWORD i = 0; i < count; i++) {
-            WORD type = list[i] >> 12, off = list[i] & 0xFFF;
-            if (type == IMAGE_REL_BASED_DIR64) {
-                auto* p = (uint64_t*)(image.data() + rel->VirtualAddress + off);
-                *p += delta;
-            } else if (type == IMAGE_REL_BASED_HIGHLOW) {
-                auto* p = (uint32_t*)(image.data() + rel->VirtualAddress + off);
-                *p += (uint32_t)delta;
-            }
-        }
-        rel = (IMAGE_BASE_RELOCATION*)((uint8_t*)rel + rel->SizeOfBlock);
-    }
-}
-
-/* ---------- remote import resolution (con supporto forwarders) ---------- */
-
 static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
     SIZE_T read = 0;
     return ReadProcessMemory(hp, (LPCVOID)addr, buf, size, &read) && read == size;
 }
-
 static bool WriteRemote(HANDLE hp, uintptr_t addr, const void* buf, size_t size) {
     SIZE_T written = 0;
     return WriteProcessMemory(hp, (LPVOID)addr, buf, size, &written) && written == size;
+}
+static bool ReadRemoteString(HANDLE hp, uintptr_t addr, std::string& out, size_t maxLen = 260) {
+    out.clear();
+    for (size_t i = 0; i < maxLen; ++i) {
+        char c = 0;
+        if (!ReadRemote(hp, addr + i, &c, 1) || c == 0) break;
+        out.push_back(c);
+    }
+    return !out.empty();
 }
 
 static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
@@ -253,10 +236,9 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
         if (!ReadRemote(hp, moduleBase + exp.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) return 0;
 
         for (DWORD i = 0; i < exp.NumberOfNames; i++) {
-            char name[256];
-            if (!ReadRemote(hp, moduleBase + names[i], name, sizeof(name))) continue;
-            name[255] = 0;
-            if (strcmp(name, funcName) == 0) {
+            std::string name;
+            if (!ReadRemoteString(hp, moduleBase + names[i], name, 256)) continue;
+            if (name == funcName) {
                 WORD ord = ordinals[i];
                 if (ord >= exp.NumberOfFunctions) return 0;
                 if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + ord * sizeof(DWORD), &rva, sizeof(rva)))
@@ -269,16 +251,15 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
     if (rva == 0) return 0;
 
     if (rva >= expDir.VirtualAddress && rva < expDir.VirtualAddress + expDir.Size) {
-        char fwd[256]{};
-        if (!ReadRemote(hp, moduleBase + rva, fwd, sizeof(fwd) - 1)) return 0;
-        char* dot = strchr(fwd, '.');
-        if (!dot) return 0;
-        *dot = 0;
-        const char* fwdDll = fwd;
-        const char* fwdFunc = dot + 1;
+        std::string fwd;
+        if (!ReadRemoteString(hp, moduleBase + rva, fwd, 256)) return 0;
+        auto dot = fwd.find('.');
+        if (dot == std::string::npos) return 0;
+        std::string fwdDll = fwd.substr(0, dot);
+        std::string fwdFunc = fwd.substr(dot + 1);
 
         char fwdDllExt[MAX_PATH];
-        EnsureDllExt(fwdDll, fwdDllExt, sizeof(fwdDllExt));
+        EnsureDllExt(fwdDll.c_str(), fwdDllExt, sizeof(fwdDllExt));
 
         uintptr_t fwdBase = GetRemoteModuleBase(pid, fwdDllExt);
         if (!fwdBase) {
@@ -287,366 +268,148 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
         }
 
         if (fwdFunc[0] == '#') {
-            WORD fwdOrd = (WORD)atoi(fwdFunc + 1);
+            WORD fwdOrd = (WORD)atoi(fwdFunc.c_str() + 1);
             return ResolveRemoteExportInternal(hp, pid, fwdBase, nullptr, fwdOrd, true, depth + 1);
         }
-        return ResolveRemoteExportInternal(hp, pid, fwdBase, fwdFunc, 0, false, depth + 1);
+        return ResolveRemoteExportInternal(hp, pid, fwdBase, fwdFunc.c_str(), 0, false, depth + 1);
     }
 
     return moduleBase + rva;
 }
 
-static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, HANDLE hp, DWORD pid) {
+/* ---------- relocs/imports in place su immagine SEC_IMAGE ---------- */
+
+static void ApplyRelocsRemote(HANDLE hp, uintptr_t base, IMAGE_NT_HEADERS64* nt, uintptr_t newBase) {
+    int64_t delta = (int64_t)(newBase - nt->OptionalHeader.ImageBase);
+    if (!delta) return;
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (!dir.VirtualAddress || !dir.Size) return;
+
+    uint32_t off = dir.VirtualAddress;
+    uint32_t end = dir.VirtualAddress + dir.Size;
+    while (off + sizeof(IMAGE_BASE_RELOCATION) <= end) {
+        IMAGE_BASE_RELOCATION blk{};
+        if (!ReadRemote(hp, base + off, &blk, sizeof(blk))) break;
+        if (blk.SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) break;
+        uint32_t count = (blk.SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+        for (uint32_t i = 0; i < count; ++i) {
+            WORD entry = 0;
+            if (!ReadRemote(hp, base + off + sizeof(IMAGE_BASE_RELOCATION) + i * 2, &entry, 2)) break;
+            WORD type = entry >> 12;
+            WORD rvaOff = entry & 0xFFF;
+            if (type == IMAGE_REL_BASED_DIR64) {
+                uint64_t v = 0;
+                if (ReadRemote(hp, base + blk.VirtualAddress + rvaOff, &v, 8)) {
+                    v = (uint64_t)((int64_t)v + delta);
+                    WriteRemote(hp, base + blk.VirtualAddress + rvaOff, &v, 8);
+                }
+            } else if (type == IMAGE_REL_BASED_HIGHLOW) {
+                uint32_t v = 0;
+                if (ReadRemote(hp, base + blk.VirtualAddress + rvaOff, &v, 4)) {
+                    v = (uint32_t)((int64_t)v + delta);
+                    WriteRemote(hp, base + blk.VirtualAddress + rvaOff, &v, 4);
+                }
+            }
+        }
+        off += blk.SizeOfBlock;
+    }
+}
+
+static void ResolveImportsRemoteInPlace(HANDLE hp, DWORD pid, uintptr_t base, IMAGE_NT_HEADERS64* nt) {
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
-    auto* imp = (IMAGE_IMPORT_DESCRIPTOR*)(image.data() + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* dllName = (const char*)(image.data() + imp->Name);
 
-        HMODULE localMod = LoadLibraryA(dllName);
-        if (!localMod) {
-            LogFmt(L"local LoadLibraryA fail: %hs", dllName);
+    uint32_t descOff = 0;
+    for (;;) {
+        IMAGE_IMPORT_DESCRIPTOR imp{};
+        if (!ReadRemote(hp, base + dir.VirtualAddress + descOff, &imp, sizeof(imp))) break;
+        if (!imp.Name) break;
+
+        std::string dllName;
+        if (!ReadRemoteString(hp, base + imp.Name, dllName, 260)) {
+            descOff += sizeof(imp);
             continue;
         }
-        char path[MAX_PATH];
-        GetModuleFileNameA(localMod, path, MAX_PATH);
-        const char* baseName = strrchr(path, '\\');
-        if (baseName) baseName++; else baseName = path;
+
+        HMODULE localMod = LoadLibraryA(dllName.c_str());
+        const char* baseName = dllName.c_str();
+        if (localMod) {
+            char path[MAX_PATH];
+            GetModuleFileNameA(localMod, path, MAX_PATH);
+            const char* bn = strrchr(path, '\\');
+            if (bn) baseName = bn + 1;
+        }
 
         uintptr_t remoteBase = GetRemoteModuleBase(pid, baseName);
         if (!remoteBase) {
             LogFmt(L"remote module not found: %hs", baseName);
+            descOff += sizeof(imp);
             continue;
         }
 
-        auto* thunk = (IMAGE_THUNK_DATA64*)(image.data() +
-            (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-        auto* iat = (IMAGE_THUNK_DATA64*)(image.data() + imp->FirstThunk);
-        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
+        uint32_t thunkRva = imp.OriginalFirstThunk ? imp.OriginalFirstThunk : imp.FirstThunk;
+        uint32_t iatRva = imp.FirstThunk;
+        for (uint32_t i = 0;; ++i) {
+            IMAGE_THUNK_DATA64 thunk{};
+            if (!ReadRemote(hp, base + thunkRva + i * 8, &thunk, 8) || !thunk.u1.AddressOfData) break;
+
             uintptr_t addr = 0;
-            if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
-                WORD ord = (WORD)(thunk->u1.Ordinal & 0xFFFF);
+            if (IMAGE_SNAP_BY_ORDINAL64(thunk.u1.Ordinal)) {
+                WORD ord = (WORD)(thunk.u1.Ordinal & 0xFFFF);
                 addr = ResolveRemoteExportInternal(hp, pid, remoteBase, nullptr, ord, true, 0);
-                if (!addr) {
-                    LogFmt(L"ordinal not found: %hs!%u", baseName, (unsigned)ord);
-                }
+                if (!addr) LogFmt(L"ordinal not found: %hs!%u", baseName, (unsigned)ord);
             } else {
-                auto* ib = (IMAGE_IMPORT_BY_NAME*)(image.data() + thunk->u1.AddressOfData);
-                addr = ResolveRemoteExportInternal(hp, pid, remoteBase, (const char*)ib->Name, 0, false, 0);
-                if (!addr) {
-                    LogFmt(L"export not found: %hs!%hs", baseName, (const char*)ib->Name);
+                std::string funcName;
+                if (ReadRemoteString(hp, base + (thunk.u1.AddressOfData + 2), funcName, 256)) {
+                    addr = ResolveRemoteExportInternal(hp, pid, remoteBase, funcName.c_str(), 0, false, 0);
+                    if (!addr) LogFmt(L"export not found: %hs!%hs", baseName, funcName.c_str());
                 }
             }
-            iat->u1.Function = addr;
+            WriteRemote(hp, base + iatRva + i * 8, &addr, 8);
         }
+
+        descOff += sizeof(imp);
     }
 }
 
-/* ---------- Hyperion thread map bypass (scan + RVA) ---------- */
-
-struct ThreadNode {
-    uintptr_t next;
-    uintptr_t prev;
-    DWORD     tid;
-    DWORD     pad0;
-    uint64_t  timeCreated;
-    uintptr_t startAddress;
-    uintptr_t arg;
-};
-
-static bool ValidateThreadNode(HANDLE hp, uintptr_t head, uintptr_t rbxDll, uintptr_t& outNext) {
-    outNext = 0;
-    if (head < 0x10000 || head > 0x7FFFFFFFFFFFULL) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQueryEx(hp, (LPCVOID)head, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-
-    ThreadNode n{};
-    if (!ReadRemote(hp, head, &n, sizeof(n))) return false;
-    if (n.tid < 4 || n.tid > 100000) return false;
-    if (n.startAddress < rbxDll || n.startAddress > rbxDll + 0x20000000ULL) return false;
-    outNext = n.next;
-    return true;
-}
-
-static bool FindHyperionThreadMap(HANDLE hp, DWORD pid, uintptr_t& outMapAddr, uintptr_t& outHead) {
-    uintptr_t rbxDll = GetRemoteModuleBase(pid, "RobloxPlayerBeta.dll");
-    if (!rbxDll) { LogBoth(L"scan: RobloxPlayerBeta.dll base not found"); return false; }
-
+static DWORD GetExportRvaRemote(HANDLE hp, uintptr_t base, const char* name) {
     IMAGE_DOS_HEADER dos{};
-    if (!ReadRemote(hp, rbxDll, &dos, sizeof(dos))) return false;
+    if (!ReadRemote(hp, base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
     IMAGE_NT_HEADERS64 nt{};
-    if (!ReadRemote(hp, rbxDll + dos.e_lfanew, &nt, sizeof(nt))) return false;
+    if (!ReadRemote(hp, base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
 
-    auto* sec = IMAGE_FIRST_SECTION(&nt);
-    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; i++, sec++) {
-        char name[9]{};
-        memcpy(name, sec->Name, 8);
-        if (strcmp(name, ".data") != 0) continue;
-
-        uintptr_t secStart = rbxDll + sec->VirtualAddress;
-        size_t secSize = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
-        if (secSize == 0 || secSize > 0x8000000) continue;
-
-        std::vector<uint8_t> buf(secSize);
-        if (!ReadRemote(hp, secStart, buf.data(), buf.size())) return false;
-
-        for (size_t off = 0; off + 8 <= buf.size(); off += 8) {
-            uint64_t val = 0;
-            memcpy(&val, buf.data() + off, 8);
-            if (val < 0x10000 || val > 0x7FFFFFFFFFFFULL) continue;
-
-            uintptr_t next = 0;
-            if (ValidateThreadNode(hp, (uintptr_t)val, rbxDll, next)) {
-                outMapAddr = secStart + off;
-                outHead = (uintptr_t)val;
-                ThreadNode n{};
-                ReadRemote(hp, outHead, &n, sizeof(n));
-                LogFmt(L"scan: candidate map @ 0x%016llX head=0x%016llX tid0=%u start0=0x%016llX",
-                       (unsigned long long)outMapAddr, (unsigned long long)outHead,
-                       n.tid, (unsigned long long)n.startAddress);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t startAddr, uintptr_t mapRva) {
-    uintptr_t rbxDll = GetRemoteModuleBase(pid, "RobloxPlayerBeta.dll");
-    if (!rbxDll) { LogBoth(L"Hyperion bypass: RobloxPlayerBeta.dll base not found"); return false; }
-
-    uintptr_t mapAddr = 0, head = 0;
-    bool found = false;
-
-    if (mapRva) {
-        mapAddr = rbxDll + mapRva;
-        if (ReadRemote(hp, mapAddr, &head, sizeof(head))) {
-            uintptr_t next = 0;
-            if (head == 0 || ValidateThreadNode(hp, head, rbxDll, next)) {
-                LogFmt(L"Hyperion map via RVA 0x%llX -> head=0x%016llX",
-                       (unsigned long long)mapRva, (unsigned long long)head);
-                found = true;
-            } else {
-                LogFmt(L"Hyperion map via RVA 0x%llX -> head=0x%016llX (invalid, ignored)",
-                       (unsigned long long)mapRva, (unsigned long long)head);
-            }
-        }
-    }
-
-    if (!found) {
-        LogBoth(L"Hyperion bypass: scanning .data for map");
-        if (FindHyperionThreadMap(hp, pid, mapAddr, head)) {
-            found = true;
-            LogFmt(L"Hyperion map via scan @ 0x%016llX -> head=0x%016llX",
-                   (unsigned long long)mapAddr, (unsigned long long)head);
-        }
-    }
-
-    if (!found) {
-        LogBoth(L"Hyperion bypass: thread map not found (RVA wrong and scan failed)");
-        return false;
-    }
-
-    uintptr_t node = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!node) { LogBoth(L"Hyperion bypass: VirtualAllocEx node failed"); return false; }
-
-    ThreadNode n{};
-    n.next = head;
-    n.prev = 0;
-    n.tid = tid;
-    n.timeCreated = GetTickCount64();
-    n.startAddress = startAddr;
-
-    if (!WriteRemote(hp, node, &n, sizeof(n))) { LogBoth(L"Hyperion bypass: write node failed"); return false; }
-    if (head) {
-        uintptr_t prevField = head + offsetof(ThreadNode, prev);
-        WriteRemote(hp, prevField, &node, sizeof(node));
-    }
-    if (!WriteRemote(hp, mapAddr, &node, sizeof(node))) { LogBoth(L"Hyperion bypass: write map head failed"); return false; }
-
-    LogFmt(L"Hyperion bypass: node @ 0x%016llX inserted (tid=%u, head=0x%016llX, mapAddr=0x%016llX)",
-           (unsigned long long)node, tid, (unsigned long long)head, (unsigned long long)mapAddr);
-    return true;
-}
-
-using PFN_NtCreateThreadEx = NTSTATUS(NTAPI*)(
-    PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
-    ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
-
-using PFN_RtlCreateUserThread = LONG(NTAPI*)(
-    HANDLE, PVOID, BOOLEAN, ULONG, PSIZE_T, PSIZE_T,
-    PVOID, PVOID, PHANDLE, PVOID);
-
-static HANDLE CreateSuspendedRemoteThread(HANDLE hp, void* start, void* param, DWORD& outTid) {
-    outTid = 0;
-
-    auto ntCreate = (PFN_NtCreateThreadEx)GetProcAddress(
-        GetModuleHandleW(L"ntdll.dll"), "NtCreateThreadEx");
-    if (ntCreate) {
-        HANDLE th = nullptr;
-        NTSTATUS st = ntCreate(&th, THREAD_ALL_ACCESS, nullptr, hp, start, param,
-                               THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, nullptr);
-        LogFmt(L"NtCreateThreadEx(suspended) status=0x%08X", (unsigned)st);
-        if (st >= 0 && th) {
-            outTid = GetThreadId(th);
-            return th;
-        }
-    }
-
-    auto rtlCreate = (PFN_RtlCreateUserThread)GetProcAddress(
-        GetModuleHandleW(L"ntdll.dll"), "RtlCreateUserThread");
-    if (rtlCreate) {
-        HANDLE th = nullptr;
-        LONG st = rtlCreate(hp, nullptr, TRUE, 0, nullptr, nullptr, start, param, &th, nullptr);
-        LogFmt(L"RtlCreateUserThread(suspended) status=0x%08X", (unsigned)st);
-        if (st >= 0 && th) {
-            outTid = GetThreadId(th);
-            return th;
-        }
-    }
-
-    return nullptr;
-}
-
-static void* WriteStub(HANDLE hp, DWORD entryRva) {
-    uint8_t stub[] = {
-        0x48, 0x89, 0xC8, 0x48, 0xC7, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x4D, 0x31, 0xC0,
-        0x48, 0x05, 0, 0, 0, 0, 0x48, 0x83, 0xEC, 0x28, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3
-    };
-    memcpy(stub + 14, &entryRva, 4);
-    void* m = VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!m) return nullptr;
-    SIZE_T w = 0;
-    WriteProcessMemory(hp, m, stub, sizeof(stub), &w);
-    DWORD old = 0;
-    VirtualProtectEx(hp, m, 0x1000, PAGE_EXECUTE_READ, &old);
-    return m;
-}
-
-static void* WriteStubForExport(HANDLE hp, DWORD exportRva) {
-    uint8_t stub[] = {
-        0x48, 0x89, 0xC8,
-        0x48, 0x05, 0, 0, 0, 0,
-        0x48, 0x83, 0xEC, 0x28,
-        0xFF, 0xD0,
-        0x48, 0x83, 0xC4, 0x28,
-        0xC3
-    };
-    memcpy(stub + 5, &exportRva, 4);
-    void* m = VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!m) return nullptr;
-    SIZE_T w = 0;
-    WriteProcessMemory(hp, m, stub, sizeof(stub), &w);
-    DWORD old = 0;
-    VirtualProtectEx(hp, m, 0x1000, PAGE_EXECUTE_READ, &old);
-    return m;
-}
-
-static DWORD GetExportRva(const std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, const char* name) {
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (!dir.VirtualAddress || !dir.Size) return 0;
-    auto* exp = (IMAGE_EXPORT_DIRECTORY*)(image.data() + dir.VirtualAddress);
-    auto* names = (DWORD*)(image.data() + exp->AddressOfNames);
-    auto* ordinals = (WORD*)(image.data() + exp->AddressOfNameOrdinals);
-    auto* funcs = (DWORD*)(image.data() + exp->AddressOfFunctions);
-    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
-        const char* n = (const char*)(image.data() + names[i]);
-        if (strcmp(n, name) == 0) {
+    IMAGE_EXPORT_DIRECTORY exp{};
+    if (!ReadRemote(hp, base + dir.VirtualAddress, &exp, sizeof(exp))) return 0;
+
+    std::vector<DWORD> names(exp.NumberOfNames);
+    if (!ReadRemote(hp, base + exp.AddressOfNames, names.data(), names.size() * sizeof(DWORD))) return 0;
+    std::vector<WORD> ordinals(exp.NumberOfNames);
+    if (!ReadRemote(hp, base + exp.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) return 0;
+    std::vector<DWORD> funcs(exp.NumberOfFunctions);
+    if (!ReadRemote(hp, base + exp.AddressOfFunctions, funcs.data(), funcs.size() * sizeof(DWORD))) return 0;
+
+    for (DWORD i = 0; i < exp.NumberOfNames; ++i) {
+        std::string n;
+        if (!ReadRemoteString(hp, base + names[i], n, 256)) continue;
+        if (n == name) {
             WORD ord = ordinals[i];
-            return funcs[ord];
+            if (ord < funcs.size()) return funcs[ord];
         }
     }
     return 0;
 }
 
-static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* param,
-                                      uintptr_t mapRva, const wchar_t* label) {
-    DWORD tid = 0;
-    HANDLE th = CreateSuspendedRemoteThread(hp, stub, param, tid);
-    if (!th) { LogFmt(L"%ls: suspended thread creation failed", label); return false; }
+using PFN_NtCreateSection = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
+using PFN_NtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, DWORD, ULONG, ULONG);
 
-    LogFmt(L"%ls: suspended tid=%u — patching Hyperion map", label, tid);
-    InsertHyperionThreadMap(hp, pid, tid, (uintptr_t)stub, mapRva);
-
-    ResumeThread(th);
-    WaitForSingleObject(th, 2500);
-    DWORD ec = 0;
-    GetExitCodeThread(th, &ec);
-    CloseHandle(th);
-
-    LogFmt(L"%ls: resumed, exit=0x%08X", label, ec);
-    return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
-}
-
-static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva, uintptr_t mapRva) {
-    void* stub = WriteStub(hp, entryRva);
-    if (!stub) { LogBoth(L"stub alloc failed"); return false; }
-    if (RunStubWithHyperionBypass(hp, pid, stub, base, mapRva, L"entry")) return true;
-
-    if (initDllRva) {
-        void* stub2 = WriteStubForExport(hp, initDllRva);
-        if (stub2) {
-            LogBoth(L"trying InitDll export directly (Hyperion bypass)");
-            if (RunStubWithHyperionBypass(hp, pid, stub2, base, mapRva, L"InitDll")) return true;
-        } else {
-            LogBoth(L"InitDll stub alloc failed");
-        }
-    } else {
-        LogBoth(L"no InitDll export — skipping direct call");
-    }
-    return false;
-}
-
-/* ---------- fetch HyperionThreadMapRva da offsets.json ---------- */
-
-static std::string FetchString(const std::string& url) {
-    HINTERNET net = InternetOpenA("launcher", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!net) return {};
-    HINTERNET req = InternetOpenUrlA(net, url.c_str(), nullptr, 0, INTERNET_FLAG_RELOAD, 0);
-    if (!req) { InternetCloseHandle(net); return {}; }
-    std::string out;
-    char buf[4096];
-    DWORD read = 0;
-    while (InternetReadFile(req, buf, sizeof(buf), &read) && read) out.append(buf, read);
-    InternetCloseHandle(req);
-    InternetCloseHandle(net);
-    return out;
-}
-
-static std::string GetJsonField(const std::string& json, const char* key) {
-    std::string needle = std::string("\"") + key + "\"";
-    auto p = json.find(needle);
-    if (p == std::string::npos) return {};
-    p = json.find(':', p + needle.size());
-    if (p == std::string::npos) return {};
-    p = json.find('"', p + 1);
-    if (p == std::string::npos) return {};
-    auto q = json.find('"', p + 1);
-    if (q == std::string::npos) return {};
-    return json.substr(p + 1, q - p - 1);
-}
-
-static uintptr_t ParseHexStr(const std::string& s) {
-    if (s.empty()) return 0;
-    return static_cast<uintptr_t>(std::strtoull(s.c_str(), nullptr, 16));
-}
-
-static uintptr_t FetchHyperionMapRva() {
-    const std::string url =
-        "https://raw.githubusercontent.com/cacloemanuele-lang/executor-idk-name/refs/heads/main/offsets/offsets.json";
-    std::string body = FetchString(url);
-    if (body.empty()) return 0;
-    return ParseHexStr(GetJsonField(body, "HyperionThreadMapRva"));
-}
-
-static bool MapDll(DWORD pid, const std::wstring& path) {
+static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     wchar_t lp[MAX_PATH];
     GetTempPathW(MAX_PATH, lp);
     lstrcatW(lp, L"tracker_inject_log.txt");
     DeleteFileW(lp);
-    LogBoth(L"Map start");
+    LogBoth(L"Map(SEC_IMAGE) start");
 
     HANDLE hp = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
@@ -657,64 +420,73 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
         return false;
     }
 
-    auto bytes = ReadFileBytes(path.c_str());
-    if (bytes.size() < sizeof(IMAGE_DOS_HEADER)) {
-        LogBoth(L"DLL read fail");
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        LogBoth(L"CreateFileW(executor.dll) fail");
         CloseHandle(hp);
         return false;
     }
 
-    auto* dos = (IMAGE_DOS_HEADER*)bytes.data();
-    auto* nt = (IMAGE_NT_HEADERS64*)(bytes.data() + dos->e_lfanew);
-    DWORD imageSize = nt->OptionalHeader.SizeOfImage;
-    DWORD entry = nt->OptionalHeader.AddressOfEntryPoint;
-
-    auto& tls = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
-    if (tls.VirtualAddress && tls.Size) {
-        LogBoth(L"TLS directory present — manual map may crash CRT startup");
-    } else {
-        LogBoth(L"no TLS directory");
-    }
-
-    void* remote = VirtualAllocEx(hp, nullptr, imageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) {
-        LogBoth(L"VirtualAllocEx fail");
-        CloseHandle(hp);
-        return false;
-    }
-    LogFmt(L"Remote @ 0x%016llX size=0x%X entry=0x%X",
-           (unsigned long long)(uintptr_t)remote, imageSize, entry);
-
-    std::vector<uint8_t> mapped(imageSize, 0);
-    DWORD hc = nt->OptionalHeader.SizeOfHeaders;
-    if (hc > bytes.size()) hc = (DWORD)bytes.size();
-    memcpy(mapped.data(), bytes.data(), hc);
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
-        if (sec->SizeOfRawData && sec->PointerToRawData + sec->SizeOfRawData <= bytes.size() &&
-            sec->VirtualAddress + sec->SizeOfRawData <= imageSize)
-            memcpy(mapped.data() + sec->VirtualAddress, bytes.data() + sec->PointerToRawData, sec->SizeOfRawData);
-    }
-    ApplyRelocs(mapped, nt, (uintptr_t)remote);
-    ResolveImportsRemote(mapped, nt, hp, pid);
-
-    DWORD initDllRva = GetExportRva(mapped, nt, "InitDll");
-    if (initDllRva) {
-        LogFmt(L"InitDll export RVA=0x%X", initDllRva);
-    } else {
-        LogBoth(L"InitDll export not found");
-    }
-
-    SIZE_T wr = 0;
-    if (!WriteProcessMemory(hp, remote, mapped.data(), mapped.size(), &wr) || wr != mapped.size()) {
-        LogBoth(L"WPM fail");
-        VirtualFreeEx(hp, remote, 0, MEM_RELEASE);
+    auto NtCreateSec = (PFN_NtCreateSection)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection");
+    auto NtMapView = (PFN_NtMapViewOfSection)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtMapViewOfSection");
+    if (!NtCreateSec || !NtMapView) {
+        LogBoth(L"NtCreateSection/NtMapViewOfSection missing");
+        CloseHandle(hFile);
         CloseHandle(hp);
         return false;
     }
 
-    sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+    HANDLE hSection = nullptr;
+    NTSTATUS st = NtCreateSec(&hSection, SECTION_ALL_ACCESS, nullptr, nullptr,
+                              PAGE_READONLY, SEC_IMAGE, hFile);
+    if (st < 0) {
+        LogFmt(L"NtCreateSection(SEC_IMAGE) status=0x%08X", (unsigned)st);
+        CloseHandle(hFile);
+        CloseHandle(hp);
+        return false;
+    }
+
+    PVOID remoteBase = nullptr;
+    SIZE_T viewSize = 0;
+    st = NtMapView(hSection, hp, &remoteBase, 0, 0, nullptr, &viewSize, 1 /*ViewShare*/, 0, PAGE_READONLY);
+    if (st < 0 || !remoteBase) {
+        LogFmt(L"NtMapViewOfSection status=0x%08X", (unsigned)st);
+        CloseHandle(hSection);
+        CloseHandle(hFile);
+        CloseHandle(hp);
+        return false;
+    }
+
+    uintptr_t base = (uintptr_t)remoteBase;
+    LogFmt(L"Mapped SEC_IMAGE @ 0x%016llX size=0x%llX", (unsigned long long)base, (unsigned long long)viewSize);
+
+    IMAGE_DOS_HEADER dos{};
+    if (!ReadRemote(hp, base, &dos, sizeof(dos))) {
+        LogBoth(L"ReadRemote DOS fail");
+        return false;
+    }
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadRemote(hp, base + dos.e_lfanew, &nt, sizeof(nt))) {
+        LogBoth(L"ReadRemote NT fail");
+        return false;
+    }
+
+    // Set all sections to RWX temporarily to apply reloc/import
+    auto* sec = IMAGE_FIRST_SECTION(&nt);
+    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++sec) {
+        DWORD old = 0;
+        VirtualProtectEx(hp, (uint8_t*)base + sec->VirtualAddress,
+                         sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData,
+                         PAGE_EXECUTE_READWRITE, &old);
+    }
+
+    ApplyRelocsRemote(hp, base, &nt, base);
+    ResolveImportsRemoteInPlace(hp, pid, base, &nt);
+
+    // Restore per-section protections
+    sec = IMAGE_FIRST_SECTION(&nt);
+    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++sec) {
         DWORD prot = PAGE_READONLY;
         bool x = !!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE);
         bool w = !!(sec->Characteristics & IMAGE_SCN_MEM_WRITE);
@@ -722,16 +494,42 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
         else if (x) prot = PAGE_EXECUTE_READ;
         else if (w) prot = PAGE_READWRITE;
         DWORD old = 0;
-        VirtualProtectEx(hp, (uint8_t*)remote + sec->VirtualAddress,
-                         sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData, prot, &old);
+        VirtualProtectEx(hp, (uint8_t*)base + sec->VirtualAddress,
+                         sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData,
+                         prot, &old);
     }
 
-    LogBoth(L"Image written — DllMain");
-    uintptr_t mapRva = FetchHyperionMapRva();
-    LogFmt(L"HyperionThreadMapRva from offsets.json = 0x%llX", (unsigned long long)mapRva);
-    bool ok = RunDllMainRemote(hp, pid, remote, entry, initDllRva, mapRva);
+    DWORD initDllRva = GetExportRvaRemote(hp, base, "InitDll");
+    if (!initDllRva) {
+        LogBoth(L"InitDll export not found in mapped image");
+        CloseHandle(hSection);
+        CloseHandle(hFile);
+        CloseHandle(hp);
+        return false;
+    }
+    LogFmt(L"InitDll RVA=0x%X — starting CreateRemoteThread at mapped InitDll", initDllRva);
+
+    HANDLE th = CreateRemoteThread(hp, nullptr, 0,
+                                   (LPTHREAD_START_ROUTINE)(base + initDllRva),
+                                   (LPVOID)base, 0, nullptr);
+    if (!th) {
+        LogFmt(L"CreateRemoteThread err=%u", GetLastError());
+        CloseHandle(hSection);
+        CloseHandle(hFile);
+        CloseHandle(hp);
+        return false;
+    }
+
+    WaitForSingleObject(th, 3000);
+    DWORD ec = 0;
+    GetExitCodeThread(th, &ec);
+    LogFmt(L"InitDll thread exit=0x%08X", ec);
+    CloseHandle(th);
+    CloseHandle(hSection);
+    CloseHandle(hFile);
     CloseHandle(hp);
-    return ok;
+
+    return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
 }
 
 static std::vector<BYTE> LoadRes(int id) {
@@ -881,7 +679,7 @@ static void AttachWorker() {
         return;
     }
     LogFmt(L"DLL %ls", g_dllPath.c_str());
-    if (!MapDll(pid, g_dllPath)) {
+    if (!MapDllAsImage(pid, g_dllPath)) {
         UIStatus(L"Inject failed");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
@@ -895,7 +693,7 @@ static void AttachWorker() {
     }
     if (!ready) {
         UIStatus(L"Pipe not responding");
-        UILog(L"DllMain blocked by Hyperion (no hijack — Roblox stays up)");
+        UILog(L"InitDll ran or died — check tracker_dll_log.txt");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
@@ -907,7 +705,7 @@ static void AttachWorker() {
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
-/* ---------- GUI ---------- */
+/* ---------- GUI (invariata) ---------- */
 
 static void FillRoundRect(HDC hdc, RECT rc, int r, HBRUSH br) {
     HBRUSH old = (HBRUSH)SelectObject(hdc, br);

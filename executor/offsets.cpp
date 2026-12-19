@@ -27,7 +27,6 @@ static std::string Fetch(const std::string& url) {
     return out;
 }
 
-// Estrae il valore stringa di una chiave JSON: "key": "value"
 static std::string GetField(const std::string& json, const char* key) {
     std::string needle = std::string("\"") + key + "\"";
     auto p = json.find(needle);
@@ -53,7 +52,6 @@ static uintptr_t ParseHex(const std::string& s) {
 Offsets LoadOffsets() {
     Offsets o{};
 
-    // Sostituisci <tuonome>/<repo> con il tuo username e nome repo GitHub
     const std::string url =
         "https://raw.githubusercontent.com/cacloemanuele-lang/executor-idk-name/refs/heads/main/offsets/offsets.json";
 
@@ -65,8 +63,11 @@ Offsets LoadOffsets() {
     o.DataModel     = ParseHex(GetField(body, "DataModel"));
     o.ScriptContext = ParseHex(GetField(body, "ScriptContext"));
     o.LuaState      = ParseHex(GetField(body, "LuaState"));
+    o.Print         = ParseHex(GetField(body, "Print"));
     o.LuauLoadSig   = GetField(body, "LuauLoadSig");
     o.LuaPcallSig   = GetField(body, "LuaPcallSig");
+    o.TaskDeferSig  = GetField(body, "TaskDeferSig");
+    o.HyperionThreadMapRva = ParseHex(GetField(body, "HyperionThreadMapRva"));
 
     return o;
 }

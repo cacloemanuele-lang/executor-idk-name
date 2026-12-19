@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cwchar>
 #include <cstdarg>
 #include <cstddef>
@@ -173,22 +174,32 @@ static bool ReadRemoteString(HANDLE hp, uintptr_t addr, std::string& out, size_t
     return !out.empty();
 }
 
-static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
+static bool GetRemoteModuleInfo(DWORD pid, const char* dllName, uintptr_t& outBase, size_t& outSize) {
+    outBase = 0;
+    outSize = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
+    if (snap == INVALID_HANDLE_VALUE) return false;
     MODULEENTRY32W me{ sizeof(me) };
-    uintptr_t base = 0;
+    bool found = false;
     if (Module32FirstW(snap, &me)) {
         do {
             char name[MAX_PATH];
             WideCharToMultiByte(CP_ACP, 0, me.szModule, -1, name, MAX_PATH, nullptr, nullptr);
             if (_stricmp(name, dllName) == 0) {
-                base = (uintptr_t)me.modBaseAddr;
+                outBase = (uintptr_t)me.modBaseAddr;
+                outSize = me.modBaseSize;
+                found = true;
                 break;
             }
         } while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
+    return found;
+}
+
+static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
+    uintptr_t base = 0; size_t size = 0;
+    GetRemoteModuleInfo(pid, dllName, base, size);
     return base;
 }
 
@@ -380,6 +391,178 @@ static DWORD GetExportRvaRemote(HANDLE hp, uintptr_t base, const char* name) {
 
 using PFN_NtCreateSection = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, PVOID, PLARGE_INTEGER, ULONG, ULONG, HANDLE);
 using PFN_NtMapViewOfSection = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, DWORD, ULONG, ULONG);
+using PFN_NtQueryInformationThread = NTSTATUS(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+
+static PFN_NtQueryInformationThread GetNtQueryInformationThread() {
+    static PFN_NtQueryInformationThread fn = nullptr;
+    if (!fn) {
+        fn = (PFN_NtQueryInformationThread)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    }
+    return fn;
+}
+
+static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD initDllRva) {
+    uintptr_t exeBase = 0; size_t exeSize = 0;
+    if (!GetRemoteModuleInfo(pid, "RobloxPlayerBeta.exe", exeBase, exeSize)) {
+        LogBoth(L"Hijack: cannot find RobloxPlayerBeta.exe");
+        return false;
+    }
+
+    auto ntQuery = GetNtQueryInformationThread();
+    if (!ntQuery) {
+        LogBoth(L"Hijack: NtQueryInformationThread not available");
+        return false;
+    }
+
+    HANDLE hThread = nullptr;
+    DWORD chosenTid = 0;
+    uint64_t chosenStart = 0;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, pid);
+    if (snap == INVALID_HANDLE_VALUE) {
+        LogBoth(L"Hijack: CreateToolhelp32Snapshot failed");
+        return false;
+    }
+    THREADENTRY32 te{ sizeof(te) };
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            HANDLE th = OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+                FALSE, te.th32ThreadID);
+            if (!th) continue;
+
+            uint64_t startAddr = 0;
+            NTSTATUS st = ntQuery(th, 9 /*ThreadQuerySetWin32StartAddress*/, &startAddr, sizeof(startAddr), nullptr);
+            if (st >= 0 && startAddr >= exeBase && startAddr < exeBase + exeSize) {
+                hThread = th;
+                chosenTid = te.th32ThreadID;
+                chosenStart = startAddr;
+                break;
+            }
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+
+    if (!hThread) {
+        LogBoth(L"Hijack: no thread with StartAddress in RobloxPlayerBeta.exe");
+        return false;
+    }
+    LogFmt(L"Hijack: chosen tid=%u start=0x%016llX", chosenTid, (unsigned long long)chosenStart);
+
+    uintptr_t stub = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    uintptr_t newStack = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uintptr_t signalPage = (uintptr_t)VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!stub || !newStack || !signalPage) {
+        LogBoth(L"Hijack: VirtualAllocEx failed");
+        if (stub) VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+        if (newStack) VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+        if (signalPage) VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        return false;
+    }
+    uint8_t zero = 0;
+    WriteRemote(hp, signalPage, &zero, 1);
+
+    uint8_t code[64] = {};
+    uint8_t* p = code;
+
+    // sub rsp, 0x28
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xEC; *p++ = 0x28;
+
+    // mov rcx, dllBase
+    *p++ = 0x48; *p++ = 0xB9;
+    memcpy(p, &dllBase, 8); p += 8;
+
+    // mov rax, dllBase + initDllRva
+    uint64_t initDllAddr = (uint64_t)dllBase + initDllRva;
+    *p++ = 0x48; *p++ = 0xB8;
+    memcpy(p, &initDllAddr, 8); p += 8;
+
+    // call rax
+    *p++ = 0xFF; *p++ = 0xD0;
+
+    // mov rax, signalPage
+    *p++ = 0x48; *p++ = 0xB8;
+    uint64_t sp = signalPage;
+    memcpy(p, &sp, 8); p += 8;
+
+    // mov byte ptr [rax], 1
+    *p++ = 0xC6; *p++ = 0x00; *p++ = 0x01;
+
+    // jmp $
+    *p++ = 0xEB; *p++ = 0xFE;
+
+    if (!WriteRemote(hp, stub, code, (size_t)(p - code))) {
+        LogBoth(L"Hijack: write stub failed");
+        VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        return false;
+    }
+
+    if (SuspendThread(hThread) == (DWORD)-1) {
+        LogBoth(L"Hijack: SuspendThread failed");
+        VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        return false;
+    }
+
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_ALL;
+    if (!GetThreadContext(hThread, &ctx)) {
+        LogBoth(L"Hijack: GetThreadContext failed");
+        ResumeThread(hThread);
+        VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        return false;
+    }
+
+    CONTEXT origCtx = ctx;
+
+    ctx.Rip = stub;
+    ctx.Rsp = newStack + 0x10000 - 0x100;
+    ctx.Rcx = dllBase;
+
+    if (!SetThreadContext(hThread, &ctx)) {
+        LogBoth(L"Hijack: SetThreadContext failed");
+        ResumeThread(hThread);
+        VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+        VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+        CloseHandle(hThread);
+        return false;
+    }
+
+    ResumeThread(hThread);
+
+    bool signaled = false;
+    for (int i = 0; i < 500; ++i) {
+        uint8_t val = 0;
+        ReadRemote(hp, signalPage, &val, 1);
+        if (val == 1) { signaled = true; break; }
+        Sleep(10);
+    }
+
+    SuspendThread(hThread);
+    SetThreadContext(hThread, &origCtx);
+    ResumeThread(hThread);
+
+    VirtualFreeEx(hp, (void*)stub, 0, MEM_RELEASE);
+    VirtualFreeEx(hp, (void*)newStack, 0, MEM_RELEASE);
+    VirtualFreeEx(hp, (void*)signalPage, 0, MEM_RELEASE);
+    CloseHandle(hThread);
+
+    LogFmt(L"Hijack: %ls", signaled ? L"InitDll signaled" : L"timeout waiting for signal");
+    return signaled;
+}
 
 static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     wchar_t lp[MAX_PATH];
@@ -422,7 +605,7 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
     HANDLE hSection = nullptr;
     NTSTATUS st = NtCreateSec(&hSection, SECTION_ALL_ACCESS, nullptr, nullptr,
                               PAGE_READONLY, SEC_IMAGE, hFile);
-    CloseHandle(hFile); // delete-on-close scatta qui; la sezione tiene il backing
+    CloseHandle(hFile);
     if (st < 0) {
         LogFmt(L"NtCreateSection(SEC_IMAGE) status=0x%08X", (unsigned)st);
         CloseHandle(hp);
@@ -479,26 +662,13 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
         CloseHandle(hp);
         return false;
     }
-    LogFmt(L"InitDll RVA=0x%X — CreateRemoteThread at mapped InitDll", initDllRva);
+    LogFmt(L"InitDll RVA=0x%X — hijacking thread", initDllRva);
 
-    HANDLE th = CreateRemoteThread(hp, nullptr, 0,
-                                   (LPTHREAD_START_ROUTINE)(base + initDllRva),
-                                   (LPVOID)base, 0, nullptr);
-    if (!th) {
-        LogFmt(L"CreateRemoteThread err=%u", GetLastError());
-        CloseHandle(hSection);
-        CloseHandle(hp);
-        return false;
-    }
+    bool ok = HijackThreadToInitDll(hp, pid, base, initDllRva);
 
-    WaitForSingleObject(th, 3000);
-    DWORD ec = 0;
-    GetExitCodeThread(th, &ec);
-    LogFmt(L"InitDll thread exit=0x%08X", ec);
-    CloseHandle(th);
     CloseHandle(hSection);
     CloseHandle(hp);
-    return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
+    return ok;
 }
 
 static std::vector<BYTE> LoadRes(int id) {

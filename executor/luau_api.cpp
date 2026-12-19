@@ -8,7 +8,6 @@ void ResolveLuauApi(HMODULE robloxExe, LuauApi& out) {
     if (!robloxExe) return;
     uintptr_t base = reinterpret_cast<uintptr_t>(robloxExe);
 
-    // Prima prova gli export (nel caso esistano ancora)
     auto get = [robloxExe](const char* name) -> void* {
         return reinterpret_cast<void*>(GetProcAddress(robloxExe, name));
     };
@@ -21,11 +20,10 @@ void ResolveLuauApi(HMODULE robloxExe, LuauApi& out) {
     out.getglobal    = reinterpret_cast<LuaGetGlobalFn>(get("lua_getglobal"));
     out.tolstring    = reinterpret_cast<LuaToStringFn>(get("lua_tolstring"));
 
-    // Poi gli RVA noti (fonte primaria per questa build)
-    out.luau_load = reinterpret_cast<LuauLoadFn>(base + Offsets::LuauRva::luau_load);
-    out.resume    = reinterpret_cast<LuaResumeFn>(base + Offsets::LuauRva::lua_resume);
+    // RVA diretti per questa build
+    out.luau_load = reinterpret_cast<LuauLoadFn>(base + LuauRvas::luau_load);
+    out.resume    = reinterpret_cast<LuaResumeFn>(base + LuauRvas::lua_resume);
 
-    // Fallback per loadbuffer se qualcuno lo usa ancora via luaL_loadbuffer
     if (!out.luau_load) {
         auto f = get("luaL_loadbuffer");
         if (f) out.luau_load = reinterpret_cast<LuauLoadFn>(f);

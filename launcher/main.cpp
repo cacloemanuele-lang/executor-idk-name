@@ -11,9 +11,11 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
+#include <cstdarg>
+#include <cstddef>
 #include <thread>
 #include <atomic>
-#include <cwchar>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -117,15 +119,23 @@ static void FileLog(const wchar_t* msg) {
     if (h == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t line[512];
-    wsprintfW(line, L"[%02d:%02d:%02d] %s\r\n", st.wHour, st.wMinute, st.wSecond, msg);
+    wchar_t line[1024];
+    swprintf_s(line, L"[%02d:%02d:%02d] %ls\r\n", st.wHour, st.wMinute, st.wSecond, msg);
     DWORD w = 0;
-    WriteFile(h, line, (DWORD)(lstrlenW(line) * sizeof(wchar_t)), &w, nullptr);
+    WriteFile(h, line, (DWORD)(wcslen(line) * sizeof(wchar_t)), &w, nullptr);
     CloseHandle(h);
 }
 static void LogBoth(const wchar_t* m) {
     FileLog(m);
     UILog(m);
+}
+static void LogFmt(const wchar_t* fmt, ...) {
+    wchar_t buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, args);
+    va_end(args);
+    LogBoth(buf);
 }
 
 static DWORD FindProcess(const wchar_t* name) {
@@ -271,9 +281,7 @@ static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t mod
 
         uintptr_t fwdBase = GetRemoteModuleBase(pid, fwdDllExt);
         if (!fwdBase) {
-            wchar_t b[256];
-            wsprintfW(b, L"forwarder target not found: %S", fwdDllExt);
-            LogBoth(b);
+            LogFmt(L"forwarder target not found: %hs", fwdDllExt);
             return 0;
         }
 
@@ -296,9 +304,7 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
 
         HMODULE localMod = LoadLibraryA(dllName);
         if (!localMod) {
-            wchar_t b[128];
-            wsprintfW(b, L"local LoadLibraryA fail: %S", dllName);
-            LogBoth(b);
+            LogFmt(L"local LoadLibraryA fail: %hs", dllName);
             continue;
         }
         char path[MAX_PATH];
@@ -308,9 +314,7 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
 
         uintptr_t remoteBase = GetRemoteModuleBase(pid, baseName);
         if (!remoteBase) {
-            wchar_t b[128];
-            wsprintfW(b, L"remote module not found: %S", baseName);
-            LogBoth(b);
+            LogFmt(L"remote module not found: %hs", baseName);
             continue;
         }
 
@@ -323,17 +327,13 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
                 WORD ord = (WORD)(thunk->u1.Ordinal & 0xFFFF);
                 addr = ResolveRemoteExportInternal(hp, pid, remoteBase, nullptr, ord, true, 0);
                 if (!addr) {
-                    wchar_t b[128];
-                    wsprintfW(b, L"ordinal not found: %S!%u", baseName, (unsigned)ord);
-                    LogBoth(b);
+                    LogFmt(L"ordinal not found: %hs!%u", baseName, (unsigned)ord);
                 }
             } else {
                 auto* ib = (IMAGE_IMPORT_BY_NAME*)(image.data() + thunk->u1.AddressOfData);
                 addr = ResolveRemoteExportInternal(hp, pid, remoteBase, (const char*)ib->Name, 0, false, 0);
                 if (!addr) {
-                    wchar_t b[256];
-                    wsprintfW(b, L"export not found: %S!%S", baseName, (const char*)ib->Name);
-                    LogBoth(b);
+                    LogFmt(L"export not found: %hs!%hs", baseName, (const char*)ib->Name);
                 }
             }
             iat->u1.Function = addr;
@@ -347,15 +347,16 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
 static const uintptr_t kHyperionThreadMapRva = 0x286210;
 
 static void LogHexDump(const wchar_t* title, uintptr_t addr, const uint8_t* data, size_t size) {
-    wchar_t buf[256];
-    wsprintfW(buf, L"%s @ 0x%llX", title, (unsigned long long)addr);
-    LogBoth(buf);
+    LogFmt(L"%ls @ 0x%016llX", title, (unsigned long long)addr);
     for (size_t i = 0; i < size; i += 16) {
-        wchar_t line[128] = {};
+        wchar_t line[256] = {};
         wchar_t* p = line;
-        p += wsprintfW(p, L"  +%02X: ", (unsigned)i);
+        size_t rem = _countof(line);
+        p += swprintf_s(p, rem, L"  +%02X: ", (unsigned)i);
+        rem = _countof(line) - (p - line);
         for (size_t j = 0; j < 16 && i + j < size; ++j) {
-            p += wsprintfW(p, L"%02X ", data[i + j]);
+            p += swprintf_s(p, rem, L"%02X ", data[i + j]);
+            rem = _countof(line) - (p - line);
         }
         LogBoth(line);
     }
@@ -371,9 +372,7 @@ static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t s
     uintptr_t mapAddr = rbxDll + kHyperionThreadMapRva;
     uint8_t hdr[0x100]{};
     if (!ReadRemote(hp, mapAddr, hdr, sizeof(hdr))) {
-        wchar_t b[128];
-        wsprintfW(b, L"Hyperion bypass: cannot read map @ 0x%llX", (unsigned long long)mapAddr);
-        LogBoth(b);
+        LogFmt(L"Hyperion bypass: cannot read map @ 0x%016llX", (unsigned long long)mapAddr);
         return false;
     }
     LogHexDump(L"Hyperion map dump", mapAddr, hdr, 0x80);
@@ -424,12 +423,10 @@ static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t s
     }
 
     if (head) {
-        // Collega il nuovo nodo in testa alla lista
         uintptr_t prevFieldAddr = head + offsetof(ThreadNode, prev);
         WriteRemote(hp, prevFieldAddr, &node, sizeof(node));
     }
 
-    // Aggiorna il puntatore alla testa nella mappa
     bool updated = false;
     for (size_t off = 0; off <= 0x20; off += 8) {
         uintptr_t cand = 0;
@@ -443,14 +440,11 @@ static bool InsertHyperionThreadMap(HANDLE hp, DWORD pid, DWORD tid, uintptr_t s
     }
 
     if (!updated) {
-        // Fallback: scrive direttamente all'inizio
         updated = WriteRemote(hp, mapAddr, &node, sizeof(node));
     }
 
-    wchar_t b[160];
-    wsprintfW(b, L"Hyperion bypass: node @ 0x%llX inserted (tid=%u, head=0x%llX, updated=%d)",
-              (unsigned long long)node, tid, (unsigned long long)head, updated ? 1 : 0);
-    LogBoth(b);
+    LogFmt(L"Hyperion bypass: node @ 0x%016llX inserted (tid=%u, head=0x%016llX, updated=%d)",
+           (unsigned long long)node, tid, (unsigned long long)head, updated ? 1 : 0);
     return true;
 }
 
@@ -471,9 +465,7 @@ static HANDLE CreateSuspendedRemoteThread(HANDLE hp, void* start, void* param, D
         HANDLE th = nullptr;
         NTSTATUS st = ntCreate(&th, THREAD_ALL_ACCESS, nullptr, hp, start, param,
                                THREAD_CREATE_FLAGS_CREATE_SUSPENDED, 0, 0, 0, nullptr);
-        wchar_t b[128];
-        wsprintfW(b, L"NtCreateThreadEx(suspended) status=0x%08X", (unsigned)st);
-        LogBoth(b);
+        LogFmt(L"NtCreateThreadEx(suspended) status=0x%08X", (unsigned)st);
         if (st >= 0 && th) {
             outTid = GetThreadId(th);
             return th;
@@ -485,9 +477,7 @@ static HANDLE CreateSuspendedRemoteThread(HANDLE hp, void* start, void* param, D
     if (rtlCreate) {
         HANDLE th = nullptr;
         LONG st = rtlCreate(hp, nullptr, TRUE, 0, nullptr, nullptr, start, param, &th, nullptr);
-        wchar_t b[128];
-        wsprintfW(b, L"RtlCreateUserThread(suspended) status=0x%08X", (unsigned)st);
-        LogBoth(b);
+        LogFmt(L"RtlCreateUserThread(suspended) status=0x%08X", (unsigned)st);
         if (st >= 0 && th) {
             outTid = GetThreadId(th);
             return th;
@@ -552,15 +542,11 @@ static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* pa
     DWORD tid = 0;
     HANDLE th = CreateSuspendedRemoteThread(hp, stub, param, tid);
     if (!th) {
-        wchar_t b[128];
-        wsprintfW(b, L"%s: suspended thread creation failed", label);
-        LogBoth(b);
+        LogFmt(L"%ls: suspended thread creation failed", label);
         return false;
     }
 
-    wchar_t b[128];
-    wsprintfW(b, L"%s: suspended tid=%u — patching Hyperion map", label, tid);
-    LogBoth(b);
+    LogFmt(L"%ls: suspended tid=%u — patching Hyperion map", label, tid);
 
     InsertHyperionThreadMap(hp, pid, tid, (uintptr_t)stub);
 
@@ -570,8 +556,7 @@ static bool RunStubWithHyperionBypass(HANDLE hp, DWORD pid, void* stub, void* pa
     GetExitCodeThread(th, &ec);
     CloseHandle(th);
 
-    wsprintfW(b, L"%s: resumed, exit=0x%08X", label, ec);
-    LogBoth(b);
+    LogFmt(L"%ls: resumed, exit=0x%08X", label, ec);
 
     return ec != 0xC000071C && ec != 0xC0000005 && ec != 0xC0000409;
 }
@@ -610,9 +595,7 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
             PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME,
         FALSE, pid);
     if (!hp) {
-        wchar_t b[48];
-        wsprintfW(b, L"OpenProcess err=%u", GetLastError());
-        LogBoth(b);
+        LogFmt(L"OpenProcess err=%u", GetLastError());
         return false;
     }
 
@@ -641,9 +624,8 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
         CloseHandle(hp);
         return false;
     }
-    wchar_t b[96];
-    wsprintfW(b, L"Remote @ 0x%p size=0x%X entry=0x%X", remote, imageSize, entry);
-    LogBoth(b);
+    LogFmt(L"Remote @ 0x%016llX size=0x%X entry=0x%X",
+           (unsigned long long)(uintptr_t)remote, imageSize, entry);
 
     std::vector<uint8_t> mapped(imageSize, 0);
     DWORD hc = nt->OptionalHeader.SizeOfHeaders;
@@ -660,9 +642,7 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
 
     DWORD initDllRva = GetExportRva(mapped, nt, "InitDll");
     if (initDllRva) {
-        wchar_t b2[64];
-        wsprintfW(b2, L"InitDll export RVA=0x%X", initDllRva);
-        LogBoth(b2);
+        LogFmt(L"InitDll export RVA=0x%X", initDllRva);
     } else {
         LogBoth(L"InitDll export not found");
     }
@@ -836,9 +816,7 @@ static void AttachWorker() {
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
     }
-    wchar_t b[48];
-    wsprintfW(b, L"PID %u", pid);
-    UILog(b);
+    LogFmt(L"PID %u", pid);
     if (PingBridge()) {
         g_attached = true;
         UIStatus(L"Already attached");
@@ -854,7 +832,7 @@ static void AttachWorker() {
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
     }
-    UILog((L"DLL " + g_dllPath).c_str());
+    LogFmt(L"DLL %ls", g_dllPath.c_str());
     if (!MapDll(pid, g_dllPath)) {
         UIStatus(L"Inject failed");
         UIPill(L"Not attached", 0);

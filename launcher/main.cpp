@@ -984,53 +984,156 @@ static void ApplyTheme(int t) {
     }
 }
 
+static void FillRoundRect(HDC hdc, RECT rc, int radius, COLORREF fill, COLORREF border, int borderW) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, borderW, border);
+    HGDIOBJ oldB = SelectObject(hdc, br);
+    HGDIOBJ oldP = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void DrawGlowDot(HDC hdc, int cx, int cy, int r, COLORREF c) {
+    for (int i = 3; i >= 1; --i) {
+        int rr = r + i * 3;
+        int a = 18 * i;
+        COLORREF g = RGB(
+            (GetRValue(c) * a) / 255,
+            (GetGValue(c) * a) / 255,
+            (GetBValue(c) * a) / 255);
+        HBRUSH br = CreateSolidBrush(g);
+        HPEN pen = (HPEN)GetStockObject(NULL_PEN);
+        HGDIOBJ oldB = SelectObject(hdc, br);
+        HGDIOBJ oldP = SelectObject(hdc, pen);
+        Ellipse(hdc, cx - rr, cy - rr, cx + rr, cy + rr);
+        SelectObject(hdc, oldB);
+        SelectObject(hdc, oldP);
+        DeleteObject(br);
+    }
+    HBRUSH br = CreateSolidBrush(c);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+    HGDIOBJ oldB = SelectObject(hdc, br);
+    HGDIOBJ oldP = SelectObject(hdc, pen);
+    Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
 static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool navActive, bool themeCard, bool themeActive) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
-    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool hot = (dis->itemState & ODS_FOCUS) != 0;
+    const int id = (int)dis->CtlID;
+
+    // soft clear
+    HBRUSH clear = CreateSolidBrush(C_BG);
+    FillRect(hdc, &rc, clear);
+    DeleteObject(clear);
 
     COLORREF bg, fg, border;
-    if (themeCard) { bg = themeActive ? RGB(30, 24, 52) : C_BTN; fg = C_TEXT; border = themeActive ? C_ACCENT : C_BORDER; }
-    else if (nav) { bg = navActive ? RGB(30, 24, 52) : C_SIDE; fg = navActive ? C_ACC2 : C_MUTED; border = navActive ? RGB(60, 48, 100) : C_SIDE; }
-    else if (primary) { bg = disabled ? RGB(60, 50, 90) : (pressed ? C_ACC2 : C_ACCENT); fg = C_ONACC; border = bg; }
-    else { bg = disabled ? RGB(20, 16, 30) : (pressed ? RGB(36, 30, 55) : C_BTN); fg = disabled ? RGB(80, 70, 100) : C_TEXT; border = C_BORDER; }
+    if (themeCard) {
+        bg = themeActive ? RGB(28, 22, 48) : RGB(20, 16, 34);
+        fg = C_TEXT;
+        border = themeActive ? C_ACCENT : C_BORDER;
+    } else if (primary) {
+        bg = disabled ? RGB(70, 58, 110) : (pressed ? C_ACC2 : C_ACCENT);
+        fg = RGB(255, 255, 255);
+        border = bg;
+    } else if (nav) {
+        if (id == ID_HOME_NEW || id == ID_HOME_HUB || id == ID_HOME_LAUNCH || id == ID_HOME_SETTINGS) {
+            // home cards
+            bg = pressed ? RGB(30, 24, 52) : RGB(22, 17, 38);
+            fg = C_TEXT;
+            border = hot || pressed ? C_ACCENT : RGB(48, 40, 72);
+        } else {
+            bg = navActive ? RGB(36, 28, 62) : (pressed ? RGB(28, 22, 44) : RGB(16, 12, 28));
+            fg = navActive ? C_ACC2 : C_MUTED;
+            border = navActive ? C_ACCENT : RGB(16, 12, 28);
+        }
+    } else {
+        bg = disabled ? RGB(28, 24, 40) : (pressed ? RGB(40, 32, 64) : RGB(26, 20, 44));
+        fg = disabled ? C_MUTED : C_TEXT;
+        border = RGB(52, 42, 78);
+    }
 
-    HBRUSH br = CreateSolidBrush(bg);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, br);
-    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
-    int rad = themeCard ? 12 : (nav ? 10 : 8);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(br);
-    DeleteObject(pen);
+    // card shadow (home cards)
+    bool homeCard = (id == ID_HOME_NEW || id == ID_HOME_HUB || id == ID_HOME_LAUNCH || id == ID_HOME_SETTINGS);
+    if (homeCard) {
+        RECT sh = rc;
+        OffsetRect(&sh, 0, 3);
+        FillRoundRect(hdc, sh, 18, RGB(6, 4, 12), RGB(6, 4, 12), 1);
+    }
+
+    FillRoundRect(hdc, rc, homeCard ? 18 : (nav ? 14 : 12), bg, border, themeActive || navActive || homeCard ? 2 : 1);
+
+    // left accent bar for active nav
+    if (nav && navActive && !homeCard) {
+        HBRUSH abr = CreateSolidBrush(C_ACCENT);
+        RECT ar{ rc.left + 2, rc.top + 8, rc.left + 5, rc.bottom - 8 };
+        FillRect(hdc, &ar, abr);
+        DeleteObject(abr);
+    }
 
     if (themeCard) {
-        int id = (int)dis->CtlID;
         COLORREF sw = C_ACCENT;
         if (id == ID_THEME_VIOLET) sw = RGB(232, 121, 249);
         else if (id == ID_THEME_OCEAN) sw = RGB(56, 189, 248);
         else sw = RGB(167, 139, 250);
         int cx = (rc.left + rc.right) / 2;
-        int cy = rc.top + 28;
-        HBRUSH sbr = CreateSolidBrush(sw);
-        HPEN spen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
-        SelectObject(hdc, sbr);
-        SelectObject(hdc, spen);
-        Ellipse(hdc, cx - 14, cy - 14, cx + 14, cy + 14);
-        DeleteObject(sbr);
-        DeleteObject(spen);
-
+        int cy = rc.top + 30;
+        DrawGlowDot(hdc, cx, cy, 12, sw);
         wchar_t text[64]{};
         GetWindowTextW(dis->hwndItem, text, 64);
         RECT tr = rc;
-        tr.top = cy + 20;
+        tr.top = cy + 22;
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, fg);
         HFONT oldF = (HFONT)SelectObject(hdc, themeActive ? g_fontBold : g_font);
         DrawTextW(hdc, text, -1, &tr, DT_CENTER | DT_TOP | DT_SINGLELINE);
+        SelectObject(hdc, oldF);
+        return;
+    }
+
+    if (homeCard) {
+        COLORREF dots[] = {
+            RGB(167, 139, 250), RGB(232, 121, 249),
+            RGB(56, 189, 248), RGB(167, 139, 250)
+        };
+        COLORREF dc = dots[0];
+        if (id == ID_HOME_HUB) dc = dots[1];
+        else if (id == ID_HOME_LAUNCH) dc = dots[2];
+        else if (id == ID_HOME_SETTINGS) dc = dots[3];
+        int cx = (rc.left + rc.right) / 2;
+        int cy = rc.top + 26;
+        DrawGlowDot(hdc, cx, cy, 10, dc);
+
+        const wchar_t* title = L"";
+        const wchar_t* sub = L"";
+        if (id == ID_HOME_NEW) { title = L"Nuovo script"; sub = L"Inizia con un file vuoto"; }
+        else if (id == ID_HOME_HUB) { title = L"Hub degli script"; sub = L"Script della community"; }
+        else if (id == ID_HOME_LAUNCH) { title = L"Avvia"; sub = L"Apri e collega il client"; }
+        else if (id == ID_HOME_SETTINGS) { title = L"Impostazioni"; sub = L"Tema e preferenze"; }
+
+        SetBkMode(hdc, TRANSPARENT);
+        RECT tr = rc;
+        tr.top = cy + 18;
+        tr.bottom = rc.bottom - 28;
+        SetTextColor(hdc, C_TEXT);
+        HFONT oldF = (HFONT)SelectObject(hdc, g_fontBold);
+        DrawTextW(hdc, title, -1, &tr, DT_CENTER | DT_TOP | DT_SINGLELINE);
+        SelectObject(hdc, g_fontSmall ? g_fontSmall : g_font);
+        RECT sr = rc;
+        sr.top = rc.bottom - 28;
+        sr.bottom = rc.bottom - 10;
+        SetTextColor(hdc, C_MUTED);
+        DrawTextW(hdc, sub, -1, &sr, DT_CENTER | DT_TOP | DT_SINGLELINE);
         SelectObject(hdc, oldF);
         return;
     }
@@ -1041,7 +1144,15 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool na
     SetTextColor(hdc, fg);
     HFONT font = (primary || navActive) ? g_fontBold : g_font;
     HFONT oldF = (HFONT)SelectObject(hdc, font);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    UINT fmt = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    if (nav && !primary) {
+        RECT tr = rc;
+        tr.left += 16;
+        fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+        DrawTextW(hdc, text, -1, &tr, fmt);
+    } else {
+        DrawTextW(hdc, text, -1, &rc, fmt);
+    }
     SelectObject(hdc, oldF);
 }
 
@@ -1103,8 +1214,8 @@ static void Layout(HWND hwnd) {
     if (home) {
         MoveWindow(g_lblWelcome, mainX + 32, top + 24, 400, 28, TRUE);
         MoveWindow(g_lblWelcomeSub, mainX + 32, top + 54, 400, 20, TRUE);
-        int cx = mainX + 32, cy = top + 100, cw = (mainW - 80) / 2, ch = 88, gap = 16;
-        if (cw > 320) cw = 320;
+        int cx = mainX + 40, cy = top + 110, cw = (mainW - 96) / 2, ch = 112, gap = 18;
+        if (cw > 340) cw = 340;
         MoveWindow(g_btnHomeNew, cx, cy, cw, ch, TRUE);
         MoveWindow(g_btnHomeHub, cx + cw + gap, cy, cw, ch, TRUE);
         MoveWindow(g_btnHomeLaunch, cx, cy + ch + gap, cw, ch, TRUE);
@@ -1199,7 +1310,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    0, 0, 80, 28, hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
         };
 
-        g_lblBrand = mkStatic(L"Astrix");
+        g_lblBrand = mkStatic(L"ASTRIX");
         SendMessageW(g_lblBrand, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         g_btnAttach = mkBtn(L"Attach", ID_ATTACH);
         g_btnExec = mkBtn(L"Execute", ID_EXEC);
@@ -1226,7 +1337,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_lblWelcome = mkStatic(L"Benvenuto in Astrix");
         SendMessageW(g_lblWelcome, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        g_lblWelcomeSub = mkStatic(L"Editor · client · script hub");
+        g_lblWelcomeSub = mkStatic(L"Editor  |  client  |  script hub");
         SendMessageW(g_lblWelcomeSub, WM_SETFONT, (WPARAM)g_font, TRUE);
 
         g_btnHomeNew = mkBtn(L"Nuovo script", ID_HOME_NEW);
@@ -1432,20 +1543,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = (HDC)wp;
         RECT rc;
         GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, g_brBg);
-        RECT side{ 0, 54, 196, rc.bottom - 30 };
-        FillRect(hdc, &side, g_brSide);
-        RECT top{ 0, 0, rc.right, 54 };
-        HBRUSH topBr = CreateSolidBrush(RGB(14, 12, 22));
+        // deep base
+        HBRUSH base = CreateSolidBrush(RGB(10, 8, 16));
+        FillRect(hdc, &rc, base);
+        DeleteObject(base);
+        // top bar
+        RECT top{ 0, 0, rc.right, 56 };
+        HBRUSH topBr = CreateSolidBrush(RGB(12, 10, 20));
         FillRect(hdc, &top, topBr);
         DeleteObject(topBr);
-        HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
+        // sidebar
+        RECT side{ 0, 56, 200, rc.bottom - 28 };
+        HBRUSH sideBr = CreateSolidBrush(RGB(12, 9, 20));
+        FillRect(hdc, &side, sideBr);
+        DeleteObject(sideBr);
+        // subtle accent wash on home content
+        if (g_view == 3) {
+            RECT wash{ 200, 56, rc.right, rc.bottom - 28 };
+            HBRUSH wbr = CreateSolidBrush(RGB(14, 10, 24));
+            FillRect(hdc, &wash, wbr);
+            DeleteObject(wbr);
+        }
+        // separators
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(38, 32, 58));
         HPEN old = (HPEN)SelectObject(hdc, pen);
-        MoveToEx(hdc, 0, 53, nullptr); LineTo(hdc, rc.right, 53);
-        MoveToEx(hdc, 196, 54, nullptr); LineTo(hdc, 196, rc.bottom - 30);
-        MoveToEx(hdc, 0, rc.bottom - 30, nullptr); LineTo(hdc, rc.right, rc.bottom - 30);
+        MoveToEx(hdc, 0, 55, nullptr); LineTo(hdc, rc.right, 55);
+        MoveToEx(hdc, 199, 56, nullptr); LineTo(hdc, 199, rc.bottom - 28);
+        MoveToEx(hdc, 0, rc.bottom - 28, nullptr); LineTo(hdc, rc.right, rc.bottom - 28);
         SelectObject(hdc, old);
         DeleteObject(pen);
+        // top accent line
+        HPEN ap = CreatePen(PS_SOLID, 2, C_ACCENT);
+        old = (HPEN)SelectObject(hdc, ap);
+        MoveToEx(hdc, 0, 0, nullptr); LineTo(hdc, rc.right, 0);
+        SelectObject(hdc, old);
+        DeleteObject(ap);
         return 1;
     }
     case WM_DESTROY:

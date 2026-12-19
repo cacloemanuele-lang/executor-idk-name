@@ -166,7 +166,7 @@ static void ApplyRelocs(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, uin
     }
 }
 
-/* ---------- remote import resolution ---------- */
+/* ---------- remote import resolution (con supporto forwarders) ---------- */
 
 static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
     SIZE_T read = 0;
@@ -174,7 +174,7 @@ static bool ReadRemote(HANDLE hp, uintptr_t addr, void* buf, size_t size) {
 }
 
 static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    HANDLE snap = CreateToolhelp32Snapshot(THCS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     MODULEENTRY32W me{ sizeof(me) };
     uintptr_t base = 0;
@@ -192,46 +192,87 @@ static uintptr_t GetRemoteModuleBase(DWORD pid, const char* dllName) {
     return base;
 }
 
-static uintptr_t ResolveRemoteExportByName(HANDLE hp, uintptr_t moduleBase, const char* funcName) {
-    IMAGE_DOS_HEADER dos{};
-    if (!ReadRemote(hp, moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    IMAGE_NT_HEADERS64 nt{};
-    if (!ReadRemote(hp, moduleBase + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
-    auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!expDir.VirtualAddress) return 0;
-    IMAGE_EXPORT_DIRECTORY exp{};
-    if (!ReadRemote(hp, moduleBase + expDir.VirtualAddress, &exp, sizeof(exp))) return 0;
-    std::vector<DWORD> names(exp.NumberOfNames);
-    if (!ReadRemote(hp, moduleBase + exp.AddressOfNames, names.data(), names.size() * sizeof(DWORD))) return 0;
-    std::vector<WORD> ordinals(exp.NumberOfNames);
-    if (!ReadRemote(hp, moduleBase + exp.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) return 0;
-    std::vector<DWORD> funcs(exp.NumberOfFunctions);
-    if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions, funcs.data(), funcs.size() * sizeof(DWORD))) return 0;
-
-    for (DWORD i = 0; i < exp.NumberOfNames; i++) {
-        char name[256];
-        if (!ReadRemote(hp, moduleBase + names[i], name, sizeof(name))) continue;
-        if (strcmp(name, funcName) == 0) {
-            WORD ord = ordinals[i];
-            DWORD rva = funcs[ord];
-            return moduleBase + rva;
-        }
+static void EnsureDllExt(const char* in, char* out, size_t outSize) {
+    if (strchr(in, '.')) {
+        strncpy_s(out, outSize, in, _TRUNCATE);
+    } else {
+        _snprintf_s(out, outSize, _TRUNCATE, "%s.dll", in);
     }
-    return 0;
 }
 
-static uintptr_t ResolveRemoteExportByOrdinal(HANDLE hp, uintptr_t moduleBase, WORD ordinal) {
+static uintptr_t ResolveRemoteExportInternal(HANDLE hp, DWORD pid, uintptr_t moduleBase,
+                                             const char* funcName, WORD ordinal,
+                                             bool byOrdinal, int depth) {
+    if (!moduleBase || depth > 8) return 0;
+
     IMAGE_DOS_HEADER dos{};
     if (!ReadRemote(hp, moduleBase, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
     IMAGE_NT_HEADERS64 nt{};
     if (!ReadRemote(hp, moduleBase + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
     auto& expDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!expDir.VirtualAddress) return 0;
+    if (!expDir.VirtualAddress || !expDir.Size) return 0;
+
     IMAGE_EXPORT_DIRECTORY exp{};
     if (!ReadRemote(hp, moduleBase + expDir.VirtualAddress, &exp, sizeof(exp))) return 0;
-    if (ordinal < exp.Base || ordinal >= exp.Base + exp.NumberOfFunctions) return 0;
+    if (exp.NumberOfFunctions == 0) return 0;
+
     DWORD rva = 0;
-    if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + (ordinal - exp.Base) * sizeof(DWORD), &rva, sizeof(rva))) return 0;
+    if (byOrdinal) {
+        if (ordinal < exp.Base || ordinal >= exp.Base + exp.NumberOfFunctions) return 0;
+        if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + (ordinal - exp.Base) * sizeof(DWORD), &rva, sizeof(rva)))
+            return 0;
+    } else {
+        if (!funcName || !*funcName) return 0;
+        if (exp.NumberOfNames > 65536) return 0;
+        std::vector<DWORD> names(exp.NumberOfNames);
+        if (!ReadRemote(hp, moduleBase + exp.AddressOfNames, names.data(), names.size() * sizeof(DWORD))) return 0;
+        std::vector<WORD> ordinals(exp.NumberOfNames);
+        if (!ReadRemote(hp, moduleBase + exp.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) return 0;
+
+        for (DWORD i = 0; i < exp.NumberOfNames; i++) {
+            char name[256];
+            if (!ReadRemote(hp, moduleBase + names[i], name, sizeof(name))) continue;
+            name[255] = 0;
+            if (strcmp(name, funcName) == 0) {
+                WORD ord = ordinals[i];
+                if (ord >= exp.NumberOfFunctions) return 0;
+                if (!ReadRemote(hp, moduleBase + exp.AddressOfFunctions + ord * sizeof(DWORD), &rva, sizeof(rva)))
+                    return 0;
+                break;
+            }
+        }
+    }
+
+    if (rva == 0) return 0;
+
+    // Forwarder: RVA cade dentro la export directory
+    if (rva >= expDir.VirtualAddress && rva < expDir.VirtualAddress + expDir.Size) {
+        char fwd[256]{};
+        if (!ReadRemote(hp, moduleBase + rva, fwd, sizeof(fwd) - 1)) return 0;
+        char* dot = strchr(fwd, '.');
+        if (!dot) return 0;
+        *dot = 0;
+        const char* fwdDll = fwd;
+        const char* fwdFunc = dot + 1;
+
+        char fwdDllExt[MAX_PATH];
+        EnsureDllExt(fwdDll, fwdDllExt, sizeof(fwdDllExt));
+
+        uintptr_t fwdBase = GetRemoteModuleBase(pid, fwdDllExt);
+        if (!fwdBase) {
+            wchar_t b[256];
+            wsprintfW(b, L"forwarder target not found: %S", fwdDllExt);
+            LogBoth(b);
+            return 0;
+        }
+
+        if (fwdFunc[0] == '#') {
+            WORD fwdOrd = (WORD)atoi(fwdFunc + 1);
+            return ResolveRemoteExportInternal(hp, pid, fwdBase, nullptr, fwdOrd, true, depth + 1);
+        }
+        return ResolveRemoteExportInternal(hp, pid, fwdBase, fwdFunc, 0, false, depth + 1);
+    }
+
     return moduleBase + rva;
 }
 
@@ -269,7 +310,7 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
             uintptr_t addr = 0;
             if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
                 WORD ord = (WORD)(thunk->u1.Ordinal & 0xFFFF);
-                addr = ResolveRemoteExportByOrdinal(hp, remoteBase, ord);
+                addr = ResolveRemoteExportInternal(hp, pid, remoteBase, nullptr, ord, true, 0);
                 if (!addr) {
                     wchar_t b[128];
                     wsprintfW(b, L"ordinal not found: %S!%u", baseName, (unsigned)ord);
@@ -277,7 +318,7 @@ static void ResolveImportsRemote(std::vector<uint8_t>& image, IMAGE_NT_HEADERS64
                 }
             } else {
                 auto* ib = (IMAGE_IMPORT_BY_NAME*)(image.data() + thunk->u1.AddressOfData);
-                addr = ResolveRemoteExportByName(hp, remoteBase, (const char*)ib->Name);
+                addr = ResolveRemoteExportInternal(hp, pid, remoteBase, (const char*)ib->Name, 0, false, 0);
                 if (!addr) {
                     wchar_t b[256];
                     wsprintfW(b, L"export not found: %S!%S", baseName, (const char*)ib->Name);

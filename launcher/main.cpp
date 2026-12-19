@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <thread>
 #include <atomic>
+#include <cwchar>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")

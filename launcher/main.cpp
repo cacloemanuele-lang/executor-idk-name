@@ -52,6 +52,16 @@ static HWND g_lblThemeDesc = nullptr;
 static HWND g_btnThemeNight = nullptr;
 static HWND g_btnThemeViolet = nullptr;
 static HWND g_btnThemeOcean = nullptr;
+static HWND g_btnNavHome = nullptr;
+static HWND g_btnHomeNew = nullptr;
+static HWND g_btnHomeHub = nullptr;
+static HWND g_btnHomeLaunch = nullptr;
+static HWND g_btnHomeSettings = nullptr;
+static HWND g_btnTbExec = nullptr;
+static HWND g_btnTbClear = nullptr;
+static HWND g_btnTbCopy = nullptr;
+static HWND g_lblWelcome = nullptr;
+static HWND g_lblWelcomeSub = nullptr;
 static HWND g_lblThemeHint = nullptr;
 static HFONT g_font = nullptr;
 static HFONT g_fontBold = nullptr;
@@ -66,7 +76,7 @@ static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
-static int g_view = 0;
+static int g_view = 3;
 static int g_pillOk = 0;
 static int g_theme = 0;
 
@@ -84,6 +94,14 @@ static const COLORREF C_OK     = RGB(74, 222, 128);
 static const COLORREF C_ONACC  = RGB(10, 8, 18);
 
 #define ID_ATTACH 1001
+#define ID_HOME_NEW 1201
+#define ID_HOME_HUB 1202
+#define ID_HOME_LAUNCH 1203
+#define ID_HOME_SETTINGS 1204
+#define ID_TB_EXEC 1210
+#define ID_TB_CLEAR 1211
+#define ID_TB_COPY 1212
+#define ID_NAV_HOME 1100
 #define ID_EXEC 1002
 #define ID_NAV_EDITOR 1101
 #define ID_NAV_CONSOLE 1102
@@ -1033,77 +1051,125 @@ static void Layout(HWND hwnd) {
     int W = rc.right, H = rc.bottom;
     if (W < 200 || H < 200) return;
 
-    const int side = 196;
-    const int top = 54;
-    const int bot = 30;
+    const int side = 200;
+    const int top = 56;
+    const int bot = 28;
+    const int toolbarH = (g_view == 0 || g_view == 1) ? 44 : 0;
 
-    MoveWindow(g_lblBrand, 18, 15, 280, 24, TRUE);
-    MoveWindow(g_btnAttach, W - 348, 11, 104, 32, TRUE);
-    MoveWindow(g_btnExec, W - 236, 11, 104, 32, TRUE);
-    MoveWindow(g_pill, W - 120, 14, 104, 26, TRUE);
+    MoveWindow(g_lblBrand, 16, 14, 260, 24, TRUE);
+    MoveWindow(g_btnAttach, W - 348, 10, 100, 32, TRUE);
+    MoveWindow(g_btnExec, W - 236, 10, 100, 32, TRUE);
+    MoveWindow(g_pill, W - 120, 14, 100, 24, TRUE);
 
-    MoveWindow(g_lblSide, 18, top + 10, side - 36, 18, TRUE);
-    MoveWindow(g_btnNavEditor, 14, top + 36, side - 28, 36, TRUE);
-    MoveWindow(g_btnNavConsole, 14, top + 78, side - 28, 36, TRUE);
-    MoveWindow(g_btnNavTheme, 14, top + 120, side - 28, 36, TRUE);
-    MoveWindow(g_lblFolder, 18, H - bot - 36, side - 36, 20, TRUE);
+    // sidebar nav
+    int ny = top + 8;
+    if (g_lblSide) MoveWindow(g_lblSide, 16, ny, side - 32, 18, TRUE);
+    ny += 28;
+    if (g_btnNavHome) MoveWindow(g_btnNavHome, 12, ny, side - 24, 34, TRUE);
+    ny += 40;
+    if (g_btnNavEditor) MoveWindow(g_btnNavEditor, 12, ny, side - 24, 34, TRUE);
+    ny += 40;
+    if (g_btnNavConsole) MoveWindow(g_btnNavConsole, 12, ny, side - 24, 34, TRUE);
+    ny += 40;
+    if (g_btnNavTheme) MoveWindow(g_btnNavTheme, 12, ny, side - 24, 34, TRUE);
+    if (g_lblFolder) MoveWindow(g_lblFolder, 16, H - bot - 36, side - 32, 20, TRUE);
 
-    int contentH = H - top - bot;
     int mainX = side;
     int mainW = W - side;
+    int mainTop = top + toolbarH;
+    int contentH = H - mainTop - bot;
 
-    auto showTheme = [&](bool on) {
-        int cmd = on ? SW_SHOW : SW_HIDE;
-        if (g_lblThemeTitle) ShowWindow(g_lblThemeTitle, cmd);
-        if (g_lblThemeDesc) ShowWindow(g_lblThemeDesc, cmd);
-        if (g_btnThemeNight) ShowWindow(g_btnThemeNight, cmd);
-        if (g_btnThemeViolet) ShowWindow(g_btnThemeViolet, cmd);
-        if (g_btnThemeOcean) ShowWindow(g_btnThemeOcean, cmd);
-        if (g_lblThemeHint) ShowWindow(g_lblThemeHint, cmd);
-    };
+    auto show = [](HWND h, bool on) { if (h) ShowWindow(h, on ? SW_SHOW : SW_HIDE); };
+
+    // toolbar only for editor/console
+    bool tb = (g_view == 0 || g_view == 1);
+    show(g_btnTbExec, tb);
+    show(g_btnTbClear, tb);
+    show(g_btnTbCopy, tb);
+    if (tb) {
+        MoveWindow(g_btnTbExec, mainX + 12, top + 6, 80, 30, TRUE);
+        MoveWindow(g_btnTbClear, mainX + 100, top + 6, 80, 30, TRUE);
+        MoveWindow(g_btnTbCopy, mainX + 188, top + 6, 80, 30, TRUE);
+    }
+
+    // home cards
+    bool home = (g_view == 3);
+    show(g_lblWelcome, home);
+    show(g_lblWelcomeSub, home);
+    show(g_btnHomeNew, home);
+    show(g_btnHomeHub, home);
+    show(g_btnHomeLaunch, home);
+    show(g_btnHomeSettings, home);
+    if (home) {
+        MoveWindow(g_lblWelcome, mainX + 32, top + 24, 400, 28, TRUE);
+        MoveWindow(g_lblWelcomeSub, mainX + 32, top + 54, 400, 20, TRUE);
+        int cx = mainX + 32, cy = top + 100, cw = (mainW - 80) / 2, ch = 88, gap = 16;
+        if (cw > 320) cw = 320;
+        MoveWindow(g_btnHomeNew, cx, cy, cw, ch, TRUE);
+        MoveWindow(g_btnHomeHub, cx + cw + gap, cy, cw, ch, TRUE);
+        MoveWindow(g_btnHomeLaunch, cx, cy + ch + gap, cw, ch, TRUE);
+        MoveWindow(g_btnHomeSettings, cx + cw + gap, cy + ch + gap, cw, ch, TRUE);
+    }
+
+    // theme panel
+    bool theme = (g_view == 2);
+    show(g_lblThemeTitle, theme);
+    show(g_lblThemeDesc, theme);
+    show(g_btnThemeNight, theme);
+    show(g_btnThemeViolet, theme);
+    show(g_btnThemeOcean, theme);
+    show(g_lblThemeHint, theme);
+    if (theme) {
+        int tx = mainX + 32, ty = top + 24;
+        MoveWindow(g_lblThemeTitle, tx, ty, 400, 28, TRUE);
+        MoveWindow(g_lblThemeDesc, tx, ty + 36, 480, 40, TRUE);
+        MoveWindow(g_btnThemeNight, tx, ty + 100, 120, 100, TRUE);
+        MoveWindow(g_btnThemeViolet, tx + 136, ty + 100, 120, 100, TRUE);
+        MoveWindow(g_btnThemeOcean, tx + 272, ty + 100, 120, 100, TRUE);
+        MoveWindow(g_lblThemeHint, tx, ty + 220, 480, 40, TRUE);
+    }
 
     if (g_view == 0) {
         int edH = (contentH * 2) / 3;
-        if (edH < 120) edH = contentH - 100;
-        MoveWindow(g_editor, mainX, top, mainW, edH, TRUE);
-        MoveWindow(g_log, mainX, top + edH, mainW, contentH - edH, TRUE);
-        ShowWindow(g_editor, SW_SHOW);
-        ShowWindow(g_log, SW_SHOW);
-        showTheme(false);
+        MoveWindow(g_editor, mainX, mainTop, mainW, edH, TRUE);
+        MoveWindow(g_log, mainX, mainTop + edH, mainW, contentH - edH, TRUE);
+        show(g_editor, true);
+        show(g_log, true);
     } else if (g_view == 1) {
-        MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
-        MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
-        ShowWindow(g_editor, SW_HIDE);
-        ShowWindow(g_log, SW_SHOW);
-        showTheme(false);
+        MoveWindow(g_editor, mainX, mainTop, mainW, 1, TRUE);
+        MoveWindow(g_log, mainX, mainTop, mainW, contentH, TRUE);
+        show(g_editor, false);
+        show(g_log, true);
     } else {
-        MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
-        MoveWindow(g_log, mainX, top, mainW, 1, TRUE);
-        ShowWindow(g_editor, SW_HIDE);
-        ShowWindow(g_log, SW_HIDE);
-        showTheme(true);
-        int tx = mainX + 36;
-        int ty = top + 28;
-        MoveWindow(g_lblThemeTitle, tx, ty, 420, 28, TRUE);
-        MoveWindow(g_lblThemeDesc, tx, ty + 34, 480, 40, TRUE);
-        int cardY = ty + 90;
-        int cardW = 120, cardH = 110, gap = 16;
-        MoveWindow(g_btnThemeNight, tx, cardY, cardW, cardH, TRUE);
-        MoveWindow(g_btnThemeViolet, tx + cardW + gap, cardY, cardW, cardH, TRUE);
-        MoveWindow(g_btnThemeOcean, tx + 2 * (cardW + gap), cardY, cardW, cardH, TRUE);
-        MoveWindow(g_lblThemeHint, tx, cardY + cardH + 18, 480, 24, TRUE);
+        show(g_editor, false);
+        show(g_log, false);
     }
 
-    MoveWindow(g_status, 16, H - 24, W - 32, 18, TRUE);
+    if (g_status) MoveWindow(g_status, 12, H - 22, W - 24, 18, TRUE);
 
-    HWND all[] = { g_lblBrand, g_btnAttach, g_btnExec, g_pill, g_lblSide,
-                   g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_lblFolder, g_status };
-    for (HWND k : all) if (k) ShowWindow(k, SW_SHOW);
-
-    InvalidateRect(hwnd, nullptr, TRUE);
-    HWND inv[] = { g_btnNavEditor, g_btnNavConsole, g_btnNavTheme, g_btnAttach, g_btnExec,
-                   g_btnThemeNight, g_btnThemeViolet, g_btnThemeOcean };
-    for (HWND k : inv) if (k) InvalidateRect(k, nullptr, TRUE);
+    // force paint
+    HWND inv[] = {
+        g_btnNavHome, g_btnNavEditor, g_btnNavConsole, g_btnNavTheme,
+        g_btnAttach, g_btnExec, g_btnHomeNew, g_btnHomeHub, g_btnHomeLaunch, g_btnHomeSettings,
+        g_btnTbExec, g_btnTbClear, g_btnTbCopy
+    };
+    for (HWND h : inv) if (h) { ShowWindow(h, SW_SHOW); InvalidateRect(h, nullptr, TRUE); }
+    // re-hide those that should be hidden
+    if (!home) {
+        show(g_btnHomeNew, false); show(g_btnHomeHub, false);
+        show(g_btnHomeLaunch, false); show(g_btnHomeSettings, false);
+        show(g_lblWelcome, false); show(g_lblWelcomeSub, false);
+    }
+    if (!tb) { show(g_btnTbExec, false); show(g_btnTbClear, false); show(g_btnTbCopy, false); }
+    if (!theme) {
+        show(g_lblThemeTitle, false); show(g_lblThemeDesc, false);
+        show(g_btnThemeNight, false); show(g_btnThemeViolet, false);
+        show(g_btnThemeOcean, false); show(g_lblThemeHint, false);
+    }
+    if (g_view != 0) show(g_editor, g_view == 0);
+    if (g_view == 0) { show(g_editor, true); show(g_log, true); }
+    else if (g_view == 1) { show(g_editor, false); show(g_log, true); }
+    else { show(g_editor, false); show(g_log, false); }
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1133,7 +1199,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                    0, 0, 80, 28, hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
         };
 
-        g_lblBrand = mkStatic(L"Astrix Workspace");
+        g_lblBrand = mkStatic(L"Astrix");
         SendMessageW(g_lblBrand, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         g_btnAttach = mkBtn(L"Attach", ID_ATTACH);
         g_btnExec = mkBtn(L"Execute", ID_EXEC);
@@ -1142,10 +1208,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_pill, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         g_lblSide = mkStatic(L"WORKSPACE");
         SendMessageW(g_lblSide, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+        g_btnNavHome = mkBtn(L"  Home", ID_NAV_HOME);
         g_btnNavEditor = mkBtn(L"  Editor", ID_NAV_EDITOR);
         g_btnNavConsole = mkBtn(L"  Console", ID_NAV_CONSOLE);
         g_btnNavTheme = mkBtn(L"  Theme", ID_NAV_THEME);
         g_lblFolder = mkStatic(L"Local project");
+
+        g_btnTbExec = CreateWindowExW(0, L"BUTTON", L"Esegui",
+            WS_CHILD | BS_PUSHBUTTON, 0, 0, 80, 28, hwnd, (HMENU)ID_TB_EXEC, g_hInst, nullptr);
+        g_btnTbClear = CreateWindowExW(0, L"BUTTON", L"Svuota",
+            WS_CHILD | BS_PUSHBUTTON, 0, 0, 80, 28, hwnd, (HMENU)ID_TB_CLEAR, g_hInst, nullptr);
+        g_btnTbCopy = CreateWindowExW(0, L"BUTTON", L"Copia",
+            WS_CHILD | BS_PUSHBUTTON, 0, 0, 80, 28, hwnd, (HMENU)ID_TB_COPY, g_hInst, nullptr);
+        SendMessageW(g_btnTbExec, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_btnTbClear, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_btnTbCopy, WM_SETFONT, (WPARAM)g_font, TRUE);
+
+        g_lblWelcome = mkStatic(L"Benvenuto in Astrix");
+        SendMessageW(g_lblWelcome, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        g_lblWelcomeSub = mkStatic(L"Editor · client · script hub");
+        SendMessageW(g_lblWelcomeSub, WM_SETFONT, (WPARAM)g_font, TRUE);
+
+        g_btnHomeNew = mkBtn(L"Nuovo script", ID_HOME_NEW);
+        g_btnHomeHub = mkBtn(L"Hub degli script", ID_HOME_HUB);
+        g_btnHomeLaunch = mkBtn(L"Avvia", ID_HOME_LAUNCH);
+        g_btnHomeSettings = mkBtn(L"Impostazioni", ID_HOME_SETTINGS);
         SendMessageW(g_lblFolder, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
         g_lblThemeTitle = mkStatic(L"Color accents");
@@ -1181,7 +1268,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
 
         Layout(hwnd);
-        UILog(L"[ok] Astrix Workspace ready");
+        g_view = 3;
+        Layout(hwnd);
+        UILog(L"[ok] Astrix ready");
         UILog(L"[info] 1) Start Roblox and join a place");
         UILog(L"[info] 2) Attach   3) Execute");
         if (!g_dllPath.empty()) UILog((L"[info] DLL " + g_dllPath).c_str());
@@ -1194,8 +1283,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlType != ODT_BUTTON) break;
         int id = (int)dis->CtlID;
-        bool nav = (id == ID_NAV_EDITOR || id == ID_NAV_CONSOLE || id == ID_NAV_THEME);
-        bool navActive = (id == ID_NAV_EDITOR && g_view == 0) ||
+        bool nav = (id == ID_NAV_HOME || id == ID_NAV_EDITOR || id == ID_NAV_CONSOLE || id == ID_NAV_THEME
+            || id == ID_HOME_NEW || id == ID_HOME_HUB || id == ID_HOME_LAUNCH || id == ID_HOME_SETTINGS);
+        bool navActive = (id == ID_NAV_HOME && g_view == 3) ||
+                         (id == ID_NAV_EDITOR && g_view == 0) ||
                          (id == ID_NAV_CONSOLE && g_view == 1) ||
                          (id == ID_NAV_THEME && g_view == 2);
         bool themeCard = (id == ID_THEME_NIGHT || id == ID_THEME_VIOLET || id == ID_THEME_OCEAN);
@@ -1245,6 +1336,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp);
+        
+        if (id == ID_NAV_HOME) { g_view = 3; Layout(hwnd); UIStatus(L"Home"); return 0; }
+        if (id == ID_HOME_NEW) {
+            g_view = 0;
+            SetWindowTextW(g_editor, L"-- Astrix\r\nprint(\"Hello from Astrix\")\r\n");
+            Layout(hwnd); UIStatus(L"Nuovo script"); return 0;
+        }
+        if (id == ID_HOME_HUB) { UIStatus(L"Hub (presto)"); UILog(L"Hub non collegato"); return 0; }
+        if (id == ID_HOME_LAUNCH || id == ID_TB_EXEC) {
+            // same as attach-ish / exec
+        }
+        if (id == ID_HOME_SETTINGS) { g_view = 2; Layout(hwnd); UIStatus(L"Tema / impostazioni"); return 0; }
+        if (id == ID_TB_CLEAR) {
+            SetWindowTextW(g_editor, L"");
+            UIStatus(L"Svuotato");
+            return 0;
+        }
+        if (id == ID_TB_COPY) {
+            int n = GetWindowTextLengthW(g_editor);
+            std::wstring w(n + 1, 0);
+            GetWindowTextW(g_editor, &w[0], n + 1);
+            if (OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t));
+                if (h) {
+                    memcpy(GlobalLock(h), w.c_str(), (n + 1) * sizeof(wchar_t));
+                    GlobalUnlock(h);
+                    SetClipboardData(CF_UNICODETEXT, h);
+                }
+                CloseClipboard();
+                UIStatus(L"Copiato");
+            }
+            return 0;
+        }
+        if (id == ID_TB_EXEC) {
+            // fall through to execute by posting
+            PostMessageW(hwnd, WM_COMMAND, ID_EXEC, 0);
+            return 0;
+        }
+
         if (id == ID_NAV_EDITOR) { g_view = 0; Layout(hwnd); UIStatus(L"Editor"); return 0; }
         if (id == ID_NAV_CONSOLE) { g_view = 1; Layout(hwnd); UIStatus(L"Console"); return 0; }
         if (id == ID_NAV_THEME) { g_view = 2; Layout(hwnd); UIStatus(L"Theme"); return 0; }
@@ -1349,7 +1480,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int w = 1100, h = 700;
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix Workspace",
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix",
         WS_OVERLAPPEDWINDOW,
         (sw - w) / 2, (sh - h) / 2, w, h,
         nullptr, nullptr, hi, nullptr);

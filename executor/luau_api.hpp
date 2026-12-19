@@ -1,28 +1,31 @@
 #pragma once
-#include <Windows.h>
-#include <cstddef>
 #include <cstdint>
-#include <string>
-#include "offsets.hpp"
+#include <Windows.h>
+#include "offsets.hpp" // per Offsets (FakeDataModel/DataModel/...)
 
 struct lua_State;
-using lua_CFunction = int(*)(lua_State*);
+
+using LuaNewStateFn    = lua_State*(*)(void);
+using LuaOpenLibsFn    = void(*)(lua_State*);
+using LuauLoadFn       = int(*)(lua_State*, const char*, const char*, size_t, int);
+using LuaResumeFn      = int(*)(lua_State*, lua_State*, int);
+using LuaSetTopFn      = void(*)(lua_State*, int);
+using LuaPushCClosureFn= void(*)(lua_State*, void(*)(lua_State*), int, const char*);
+using LuaSetGlobalFn   = void(*)(lua_State*, const char*);
+using LuaGetGlobalFn   = void(*)(lua_State*, const char*);
+using LuaToStringFn    = const char*(*)(lua_State*, int, size_t*);
 
 struct LuauApi {
-    lua_State*(*newstate)() = nullptr;
-    void(*openlibs)(lua_State*) = nullptr;
-    int(*loadbuffer)(lua_State*, const char*, size_t, const char*) = nullptr;
-    int(*pcall)(lua_State*, int, int, int) = nullptr;
-    void(*settop)(lua_State*, int) = nullptr;
-    void(*pushcclosure)(lua_State*, lua_CFunction, int) = nullptr;
-    void(*setglobal)(lua_State*, const char*) = nullptr;
-    void(*getglobal)(lua_State*, const char*) = nullptr;
-    const char*(*tolstring)(lua_State*, int, size_t*) = nullptr;
+    LuaNewStateFn     newstate = nullptr;
+    LuaOpenLibsFn     openlibs = nullptr;
+    LuauLoadFn        luau_load = nullptr;
+    LuaResumeFn       resume = nullptr;
+    LuaSetTopFn       settop = nullptr;
+    LuaPushCClosureFn pushcclosure = nullptr;
+    LuaSetGlobalFn    setglobal = nullptr;
+    LuaGetGlobalFn    getglobal = nullptr;
+    LuaToStringFn     tolstring = nullptr;
 };
 
-// Risoluzione via export table (GetProcAddress).
-void ResolveLuauApi(HMODULE roblox, LuauApi& out);
-
-// Risoluzione via export + pattern scan di fallback.
-// "off" può contenere LuauLoadSig / LuaPcallSig per forzare i pattern.
-bool ResolveLuauApiBySignature(HMODULE roblox, const Offsets& off, LuauApi& out);
+void ResolveLuauApi(HMODULE robloxExe, LuauApi& out);
+bool ResolveLuauApiBySignature(HMODULE robloxExe, const Offsets& off, LuauApi& out);

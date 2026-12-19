@@ -8,7 +8,7 @@
 #pragma comment(lib, "wininet.lib")
 
 static std::string Fetch(const std::string& url) {
-    HINTERNET net = InternetOpenA("executor", INTERNET_OPEN_TYPE_PRECONFIG,
+    HINTERNET net = InternetOpenA("Astrix", INTERNET_OPEN_TYPE_PRECONFIG,
                                   nullptr, nullptr, 0);
     if (!net) return {};
     HINTERNET req = InternetOpenUrlA(net, url.c_str(), nullptr, 0,
@@ -31,16 +31,12 @@ static std::string GetField(const std::string& json, const char* key) {
     std::string needle = std::string("\"") + key + "\"";
     auto p = json.find(needle);
     if (p == std::string::npos) return {};
-
     p = json.find(':', p + needle.size());
     if (p == std::string::npos) return {};
-
     p = json.find('"', p + 1);
     if (p == std::string::npos) return {};
-
     auto q = json.find('"', p + 1);
     if (q == std::string::npos) return {};
-
     return json.substr(p + 1, q - p - 1);
 }
 
@@ -51,7 +47,6 @@ static uintptr_t ParseHex(const std::string& s) {
 
 Offsets LoadOffsets() {
     Offsets o{};
-
     const std::string url =
         "https://raw.githubusercontent.com/cacloemanuele-lang/executor-idk-name/refs/heads/main/offsets/offsets.json";
 

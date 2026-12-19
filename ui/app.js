@@ -1,135 +1,375 @@
-const code = document.getElementById('code');
-const gutter = document.getElementById('gutter');
-const consoleEl = document.getElementById('console');
-const pill = document.getElementById('pill');
-const statusText = document.getElementById('status-text');
-const statusDot = document.getElementById('status-dot');
-const statusMode = document.getElementById('status-mode');
-const btnAttach = document.getElementById('btn-attach');
-const btnExec = document.getElementById('btn-exec');
-const btnClear = document.getElementById('btn-clear');
+/* Astrix UI — all buttons wired */
 
-function post(action, data) {
-  const payload = Object.assign({ action }, data || {});
-  if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-    window.chrome.webview.postMessage(payload);
+const host = {
+  post(action, data) {
+    const payload = Object.assign({ action }, data || {});
+    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+      window.chrome.webview.postMessage(payload);
+      return true;
+    }
+    console.log('[host]', payload);
+    return false;
   }
-}
+};
 
-function setStatus(text, state) {
-  if (statusText) statusText.textContent = text;
-  if (statusDot) {
-    statusDot.className = 'status-dot';
-    if (state === 'ok') statusDot.classList.add('ok');
-    if (state === 'busy') statusDot.classList.add('busy');
-  }
+const state = {
+  scripts: [],
+  activeId: null,
+  tabSize: 4,
+  view: 'home' // home | editor | settings
+};
+
+const els = {
+  status: document.getElementById('status'),
+  spaces: document.getElementById('spaces'),
+  tabs: document.getElementById('tabs'),
+  code: document.getElementById('code'),
+  gutter: document.getElementById('gutter'),
+  panelHome: document.getElementById('panel-home'),
+  panelEditor: document.getElementById('panel-editor'),
+  panelSettings: document.getElementById('panel-settings'),
+  fileList: document.getElementById('file-list'),
+  toolbar: document.getElementById('toolbar')
+};
+
+function setStatus(msg) {
+  els.status.textContent = msg;
 }
 
 function updateGutter() {
-  const n = Math.max(code.value.split('\n').length, 1);
+  const n = Math.max(els.code.value.split('\n').length, 1);
   let s = '';
   for (let i = 1; i <= n; i++) s += i + '\n';
-  gutter.textContent = s;
+  els.gutter.textContent = s;
 }
-code.addEventListener('input', updateGutter);
-code.addEventListener('scroll', () => { gutter.scrollTop = code.scrollTop; });
-updateGutter();
 
-/* Nav */
-document.querySelectorAll('.nav-item').forEach((btn) => {
+function showView(name) {
+  state.view = name;
+  els.panelHome.classList.toggle('hidden', name !== 'home');
+  els.panelEditor.classList.toggle('hidden', name !== 'editor');
+  els.panelSettings.classList.toggle('hidden', name !== 'settings');
+  els.toolbar.style.display = name === 'settings' ? 'none' : 'flex';
+}
+
+function activeScript() {
+  return state.scripts.find((s) => s.id === state.activeId) || null;
+}
+
+function persistActive() {
+  const s = activeScript();
+  if (s) s.content = els.code.value;
+}
+
+function loadActive() {
+  const s = activeScript();
+  els.code.value = s ? s.content : '';
+  updateGutter();
+}
+
+function renderTabs() {
+  els.tabs.innerHTML = '';
+  const home = document.createElement('button');
+  home.type = 'button';
+  home.className = 'tab' + (state.view === 'home' && !state.activeId ? ' active' : '');
+  home.textContent = 'Home';
+  home.addEventListener('click', () => {
+    persistActive();
+    state.activeId = null;
+    showView('home');
+    renderTabs();
+    setStatus('Home');
+  });
+  els.tabs.appendChild(home);
+
+  state.scripts.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tab' + (s.id === state.activeId ? ' active' : '');
+    b.appendChild(document.createTextNode(s.name || ('Script #' + (i + 1))));
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'x';
+    x.textContent = '×';
+    x.title = 'Chiudi';
+    x.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeScript(s.id);
+    });
+    b.appendChild(x);
+    b.addEventListener('click', () => openScript(s.id));
+    els.tabs.appendChild(b);
+  });
+
+  renderFileList();
+}
+
+function renderFileList() {
+  els.fileList.innerHTML = '';
+  state.scripts.forEach((s) => {
+    const li = document.createElement('li');
+    li.textContent = s.name;
+    if (s.id === state.activeId) li.classList.add('active');
+    li.addEventListener('click', () => openScript(s.id));
+    els.fileList.appendChild(li);
+  });
+}
+
+function newScript(content) {
+  persistActive();
+  const id = 's' + Date.now();
+  const n = state.scripts.length + 1;
+  state.scripts.push({
+    id,
+    name: 'Script #' + n,
+    content: content != null ? content : '-- Astrix\nprint("Hello")\n'
+  });
+  state.activeId = id;
+  showView('editor');
+  loadActive();
+  renderTabs();
+  setStatus('Nuovo script');
+  host.post('new_script', { id });
+}
+
+function openScript(id) {
+  persistActive();
+  state.activeId = id;
+  showView('editor');
+  loadActive();
+  renderTabs();
+  setStatus('Editor');
+}
+
+function closeScript(id) {
+  const idx = state.scripts.findIndex((s) => s.id === id);
+  if (idx < 0) return;
+  if (state.activeId === id) persistActive();
+  state.scripts.splice(idx, 1);
+  if (state.activeId === id) {
+    state.activeId = state.scripts[idx] ? state.scripts[idx].id
+      : (state.scripts[idx - 1] ? state.scripts[idx - 1].id : null);
+    if (state.activeId) {
+      showView('editor');
+      loadActive();
+    } else {
+      showView('home');
+    }
+  }
+  renderTabs();
+  setStatus('Chiuso');
+}
+
+function runScript() {
+  persistActive();
+  const s = activeScript();
+  const source = s ? s.content : els.code.value;
+  if (!source || !source.trim()) {
+    setStatus('Niente da eseguire');
+    return;
+  }
+  setStatus('Esecuzione…');
+  const ok = host.post('execute', { script: source });
+  if (!ok) {
+    // demo fallback
+    setTimeout(() => setStatus('Eseguito (demo — nessun host)'), 200);
+  }
+}
+
+function clearEditor() {
+  if (state.view !== 'editor') return;
+  els.code.value = '';
+  updateGutter();
+  persistActive();
+  setStatus('Svuotato');
+}
+
+function copyEditor() {
+  const t = state.view === 'editor' ? els.code.value : '';
+  if (!t) { setStatus('Nulla da copiare'); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(() => setStatus('Copiato')).catch(() => setStatus('Copia fallita'));
+  } else {
+    host.post('copy', { text: t });
+    setStatus('Copia inviata all\'host');
+  }
+}
+
+function openFile() {
+  host.post('open_file');
+  // local fallback: prompt
+  if (!(window.chrome && window.chrome.webview)) {
+    const name = prompt('Nome file (demo)', 'script.lua');
+    if (name) newScript('-- ' + name + '\n');
+  }
+}
+
+function saveFile() {
+  persistActive();
+  const s = activeScript();
+  host.post('save_file', { name: s ? s.name : 'script.lua', content: s ? s.content : els.code.value });
+  setStatus('Salvato');
+}
+
+function insertSnippet() {
+  if (state.view !== 'editor') newScript('');
+  const snip = 'print("Astrix snippet")\n';
+  const ta = els.code;
+  const start = ta.selectionStart || 0;
+  const end = ta.selectionEnd || 0;
+  const v = ta.value;
+  ta.value = v.slice(0, start) + snip + v.slice(end);
+  updateGutter();
+  persistActive();
+  setStatus('Snippet inserito');
+}
+
+function attachClient() {
+  setStatus('Attach client…');
+  host.post('attach');
+}
+
+function launchClient() {
+  setStatus('Avvio client…');
+  host.post('launch_client');
+}
+
+// Wire toolbar
+document.getElementById('btn-exec').addEventListener('click', runScript);
+document.getElementById('btn-run').addEventListener('click', () => {
+  // Avvia = attach + execute current if any
+  attachClient();
+  if (activeScript()) setTimeout(runScript, 300);
+});
+document.getElementById('btn-clear').addEventListener('click', clearEditor);
+document.getElementById('btn-open').addEventListener('click', openFile);
+document.getElementById('btn-save').addEventListener('click', saveFile);
+document.getElementById('btn-copy').addEventListener('click', copyEditor);
+document.getElementById('btn-snip').addEventListener('click', insertSnippet);
+document.getElementById('btn-client').addEventListener('click', attachClient);
+
+// Home cards
+document.getElementById('card-new').addEventListener('click', () => newScript());
+document.getElementById('card-hub').addEventListener('click', () => {
+  setStatus('Hub (placeholder)');
+  host.post('open_hub');
+});
+document.getElementById('card-launch').addEventListener('click', launchClient);
+document.getElementById('card-settings').addEventListener('click', () => {
+  showView('settings');
+  state.activeId = null;
+  renderTabs();
+  setStatus('Impostazioni');
+});
+
+// Tree
+document.querySelectorAll('.tree-item').forEach((btn) => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.nav-item').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tree-item').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    const v = btn.dataset.view;
-    document.querySelectorAll('.view').forEach((el) => el.classList.remove('active'));
-    const target = document.getElementById('view-' + v);
-    if (target) target.classList.add('active');
+    const t = btn.dataset.tree;
+    if (t === 'scripts') {
+      if (!state.scripts.length) newScript();
+      else openScript(state.scripts[0].id);
+    } else if (t === 'auto') {
+      setStatus('Esecuzione automatica (placeholder)');
+    } else {
+      setStatus(btn.textContent.replace('▸', '').trim());
+    }
   });
 });
 
-/* Traffic / window actions */
-document.querySelectorAll('[data-action]').forEach((btn) => {
-  btn.addEventListener('click', () => post(btn.dataset.action));
-});
-
-/* Themes */
-document.querySelectorAll('.theme-card').forEach((card) => {
-  card.addEventListener('click', () => {
-    document.querySelectorAll('.theme-card').forEach((c) => c.classList.remove('active'));
-    card.classList.add('active');
-    document.body.classList.remove('theme-violet', 'theme-ocean');
-    const t = card.dataset.theme;
-    if (t === 'violet') document.body.classList.add('theme-violet');
-    if (t === 'ocean') document.body.classList.add('theme-ocean');
-    log('theme → ' + (t || 'night'), 'info');
+// Rail
+document.querySelectorAll('.rail-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.rail-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    if (btn.dataset.rail === 'settings') {
+      showView('settings');
+      state.activeId = null;
+      renderTabs();
+    } else if (btn.dataset.rail === 'explore') {
+      showView(state.activeId ? 'editor' : 'home');
+      renderTabs();
+    }
+    setStatus(btn.title || 'Ok');
   });
 });
 
-btnAttach.addEventListener('click', () => {
-  btnAttach.disabled = true;
-  btnAttach.textContent = 'Attaching…';
-  setStatus('Injecting…', 'busy');
-  post('inject');
-});
-
-btnExec.addEventListener('click', () => {
-  post('execute', { script: code.value });
-  setStatus('Executing…', 'busy');
-});
-
-if (btnClear) {
-  btnClear.addEventListener('click', () => {
-    consoleEl.innerHTML = '';
-    log('console cleared', 'info');
+// Menu (status only for now)
+document.querySelectorAll('[data-menu]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const m = btn.dataset.menu;
+    if (m === 'run') runScript();
+    else if (m === 'file') setStatus('Menu File');
+    else setStatus('Menu ' + btn.textContent);
+    host.post('menu', { id: m });
   });
-}
+});
 
-function ts() {
-  const d = new Date();
-  return String(d.getHours()).padStart(2, '0') + ':' +
-         String(d.getMinutes()).padStart(2, '0') + ':' +
-         String(d.getSeconds()).padStart(2, '0');
-}
+// Window controls
+document.querySelectorAll('[data-win]').forEach((btn) => {
+  btn.addEventListener('click', () => host.post(btn.dataset.win));
+});
 
-function log(line, kind) {
-  const row = document.createElement('div');
-  row.className = 'line' + (kind ? ' line-' + kind : '');
-  const time = document.createElement('span');
-  time.className = 'line-ts';
-  time.textContent = ts();
-  row.appendChild(time);
-  row.appendChild(document.createTextNode(line));
-  consoleEl.appendChild(row);
-  consoleEl.scrollTop = consoleEl.scrollHeight;
-}
+// Editor events
+els.code.addEventListener('input', () => {
+  updateGutter();
+  persistActive();
+});
+els.code.addEventListener('scroll', () => {
+  els.gutter.scrollTop = els.code.scrollTop;
+});
+els.code.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const ta = els.code;
+    const sp = ' '.repeat(state.tabSize);
+    const start = ta.selectionStart;
+    ta.value = ta.value.slice(0, start) + sp + ta.value.slice(ta.selectionEnd);
+    ta.selectionStart = ta.selectionEnd = start + sp.length;
+    updateGutter();
+    persistActive();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    runScript();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+    e.preventDefault();
+    saveFile();
+  }
+});
 
-/* Seed */
-log('Tracker Workspace ready', 'ok');
-log('Editor · Console · Theme — switch in the sidebar', 'info');
-log('Attach Roblox, then Execute', 'info');
+// Settings
+document.getElementById('opt-theme').addEventListener('change', (e) => {
+  document.body.classList.remove('theme-violet', 'theme-ocean');
+  if (e.target.value === 'violet') document.body.classList.add('theme-violet');
+  if (e.target.value === 'ocean') document.body.classList.add('theme-ocean');
+  setStatus('Tema: ' + e.target.value);
+});
+document.getElementById('opt-tab').addEventListener('change', (e) => {
+  state.tabSize = Math.max(2, Math.min(8, parseInt(e.target.value, 10) || 4));
+  els.spaces.textContent = String(state.tabSize);
+  els.code.style.tabSize = state.tabSize;
+  setStatus('Spazi: ' + state.tabSize);
+});
 
-window.__tracker = {
-  onAttached() {
-    pill.textContent = 'Attached';
-    pill.className = 'pill ok';
-    btnAttach.disabled = false;
-    btnAttach.textContent = 'Attach';
-    btnExec.disabled = false;
-    if (statusMode) statusMode.textContent = 'Live';
-    setStatus('Attached', 'ok');
-    log('attached', 'ok');
-  },
-  onAttachFailed(msg) {
-    pill.textContent = 'Not attached';
-    pill.className = 'pill';
-    btnAttach.disabled = false;
-    btnAttach.textContent = 'Attach';
-    setStatus(msg || 'Attach failed', null);
-    log(msg || 'attach failed', 'err');
-  },
-  onLog(msg) { log(msg); },
-  onExecResult(msg) {
-    setStatus('Ready', 'ok');
-    log(msg || 'exec done', 'ok');
+// Host → UI
+window.__astrix = {
+  onAttached() { setStatus('Client collegato'); },
+  onAttachFailed(msg) { setStatus(msg || 'Attach fallito'); },
+  onExecResult(msg) { setStatus(msg || 'Esecuzione completata'); },
+  onLog(msg) { setStatus(String(msg)); },
+  openContent(name, content) {
+    newScript(content || '');
+    const s = activeScript();
+    if (s && name) s.name = name;
+    renderTabs();
   }
 };
+
+// init
+showView('home');
+renderTabs();
+updateGutter();
+setStatus('Pronto');

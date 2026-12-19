@@ -202,42 +202,73 @@ static void* WriteStub(HANDLE hp, DWORD entryRva) {
     return m;
 }
 
+/* Stub per chiamare un export con firma BOOL WINAPI InitDll(HMODULE).
+   RCX = hModule (già in RCX dall'argomento), aggiunge base (imm32) e chiama. */
+static void* WriteStubForExport(HANDLE hp, DWORD exportRva) {
+    uint8_t stub[] = {
+        0x48, 0x89, 0xC8,                          // mov rax, rcx (hModule)
+        0x48, 0x05, 0, 0, 0, 0,                    // add rax, imm32 (RVA export)
+        0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
+        0xFF, 0xD0,                                // call rax
+        0x48, 0x83, 0xC4, 0x28,                    // add rsp, 0x28
+        0xC3                                       // ret
+    };
+    memcpy(stub + 5, &exportRva, 4);
+    void* m = VirtualAllocEx(hp, nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!m) return nullptr;
+    SIZE_T w = 0;
+    WriteProcessMemory(hp, m, stub, sizeof(stub), &w);
+    DWORD old = 0;
+    VirtualProtectEx(hp, m, 0x1000, PAGE_EXECUTE_READ, &old);
+    return m;
+}
+
+static DWORD GetExportRva(const std::vector<uint8_t>& image, IMAGE_NT_HEADERS64* nt, const char* name) {
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress || !dir.Size) return 0;
+    auto* exp = (IMAGE_EXPORT_DIRECTORY*)(image.data() + dir.VirtualAddress);
+    auto* names = (DWORD*)(image.data() + exp->AddressOfNames);
+    auto* ordinals = (WORD*)(image.data() + exp->AddressOfNameOrdinals);
+    auto* funcs = (DWORD*)(image.data() + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        const char* n = (const char*)(image.data() + names[i]);
+        if (strcmp(n, name) == 0) {
+            WORD ord = ordinals[i];
+            return funcs[ord];
+        }
+    }
+    return 0;
+}
+
 using PFN_RtlCreateUserThread = LONG(NTAPI*)(HANDLE, PVOID, BOOLEAN, ULONG, PSIZE_T, PSIZE_T, PVOID, PVOID, PHANDLE, PVOID);
 
-static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva) {
-    void* stub = WriteStub(hp, entryRva);
-    if (!stub) {
-        LogBoth(L"stub alloc failed");
-        return false;
-    }
-
-    // No thread hijack — it crashes Roblox under Hyperion.
+static bool RunStub(HANDLE hp, DWORD pid, void* stub, void* param, const wchar_t* label) {
     auto RtlCT = (PFN_RtlCreateUserThread)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlCreateUserThread");
     if (RtlCT) {
         HANDLE th = nullptr;
-        LONG st = RtlCT(hp, nullptr, FALSE, 0, nullptr, nullptr, stub, base, &th, nullptr);
-        wchar_t b[80];
-        wsprintfW(b, L"RtlCreateUserThread status=0x%08X", (unsigned)st);
+        LONG st = RtlCT(hp, nullptr, FALSE, 0, nullptr, nullptr, stub, param, &th, nullptr);
+        wchar_t b[128];
+        wsprintfW(b, L"%s RtlCreateUserThread status=0x%08X", label, (unsigned)st);
         LogBoth(b);
         if (st >= 0 && th) {
             WaitForSingleObject(th, 2500);
             DWORD ec = 0;
             GetExitCodeThread(th, &ec);
             CloseHandle(th);
-            wsprintfW(b, L"Rtl thread exit=0x%08X", ec);
+            wsprintfW(b, L"%s Rtl thread exit=0x%08X", label, ec);
             LogBoth(b);
             if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
         }
     }
 
-    HANDLE ht = CreateRemoteThread(hp, nullptr, 0, (LPTHREAD_START_ROUTINE)stub, base, 0, nullptr);
+    HANDLE ht = CreateRemoteThread(hp, nullptr, 0, (LPTHREAD_START_ROUTINE)stub, param, 0, nullptr);
     if (ht) {
         WaitForSingleObject(ht, 2500);
         DWORD ec = 0;
         GetExitCodeThread(ht, &ec);
         CloseHandle(ht);
-        wchar_t b[80];
-        wsprintfW(b, L"CreateRemoteThread exit=0x%08X", ec);
+        wchar_t b[128];
+        wsprintfW(b, L"%s CreateRemoteThread exit=0x%08X", label, ec);
         LogBoth(b);
         if (ec != 0xC0000005 && ec != 0xC000071C && ec != 0xC0000409) return true;
     }
@@ -250,15 +281,37 @@ static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva) {
             if (te.th32OwnerProcessID != pid) continue;
             HANDLE th = OpenThread(THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
             if (!th) continue;
-            if (QueueUserAPC((PAPCFUNC)stub, th, (ULONG_PTR)base)) q++;
+            if (QueueUserAPC((PAPCFUNC)stub, th, (ULONG_PTR)param)) q++;
             CloseHandle(th);
         } while (Thread32Next(snap, &te));
         CloseHandle(snap);
     }
-    wchar_t b[48];
-    wsprintfW(b, L"APC queued=%d (no hijack)", q);
+    wchar_t b[128];
+    wsprintfW(b, L"%s APC queued=%d (no hijack)", label, q);
     LogBoth(b);
     return q > 0;
+}
+
+static bool RunDllMainRemote(HANDLE hp, DWORD pid, void* base, DWORD entryRva, DWORD initDllRva) {
+    void* stub = WriteStub(hp, entryRva);
+    if (!stub) {
+        LogBoth(L"stub alloc failed");
+        return false;
+    }
+    if (RunStub(hp, pid, stub, base, L"entry")) return true;
+
+    if (initDllRva) {
+        void* stub2 = WriteStubForExport(hp, initDllRva);
+        if (stub2) {
+            LogBoth(L"trying InitDll export directly");
+            if (RunStub(hp, pid, stub2, base, L"InitDll")) return true;
+        } else {
+            LogBoth(L"InitDll stub alloc failed");
+        }
+    } else {
+        LogBoth(L"no InitDll export — skipping direct call");
+    }
+    return false;
 }
 
 static bool MapDll(DWORD pid, const std::wstring& path) {
@@ -291,6 +344,13 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
     DWORD imageSize = nt->OptionalHeader.SizeOfImage;
     DWORD entry = nt->OptionalHeader.AddressOfEntryPoint;
 
+    auto& tls = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    if (tls.VirtualAddress && tls.Size) {
+        LogBoth(L"TLS directory present — manual map may crash CRT startup");
+    } else {
+        LogBoth(L"no TLS directory");
+    }
+
     void* remote = VirtualAllocEx(hp, nullptr, imageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) {
         LogBoth(L"VirtualAllocEx fail");
@@ -314,6 +374,15 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
     ApplyRelocs(mapped, nt, (uintptr_t)remote);
     ResolveImports(mapped, nt);
 
+    DWORD initDllRva = GetExportRva(mapped, nt, "InitDll");
+    if (initDllRva) {
+        wchar_t b2[64];
+        wsprintfW(b2, L"InitDll export RVA=0x%X", initDllRva);
+        LogBoth(b2);
+    } else {
+        LogBoth(L"InitDll export not found");
+    }
+
     SIZE_T wr = 0;
     if (!WriteProcessMemory(hp, remote, mapped.data(), mapped.size(), &wr) || wr != mapped.size()) {
         LogBoth(L"WPM fail");
@@ -336,7 +405,7 @@ static bool MapDll(DWORD pid, const std::wstring& path) {
     }
 
     LogBoth(L"Image written — DllMain");
-    bool ok = RunDllMainRemote(hp, pid, remote, entry);
+    bool ok = RunDllMainRemote(hp, pid, remote, entry, initDllRva);
     CloseHandle(hp);
     return ok;
 }
@@ -601,7 +670,6 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* dis, bool primary, bool nav, bool na
     DeleteObject(br);
     DeleteObject(pen);
 
-    // Theme card: draw color swatch circle
     if (themeCard) {
         int id = (int)dis->CtlID;
         COLORREF sw = C_ACCENT;
@@ -665,7 +733,6 @@ static void Layout(HWND hwnd) {
     int mainX = side;
     int mainW = W - side;
 
-    // Hide theme panel by default
     auto showTheme = [&](bool on) {
         int cmd = on ? SW_SHOW : SW_HIDE;
         if (g_lblThemeTitle) ShowWindow(g_lblThemeTitle, cmd);
@@ -677,7 +744,6 @@ static void Layout(HWND hwnd) {
     };
 
     if (g_view == 0) {
-        // Editor: code on top, console strip under
         int edH = (contentH * 2) / 3;
         if (edH < 120) edH = contentH - 100;
         MoveWindow(g_editor, mainX, top, mainW, edH, TRUE);
@@ -686,14 +752,12 @@ static void Layout(HWND hwnd) {
         ShowWindow(g_log, SW_SHOW);
         showTheme(false);
     } else if (g_view == 1) {
-        // Console only — full pane
         MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
         MoveWindow(g_log, mainX, top, mainW, contentH, TRUE);
         ShowWindow(g_editor, SW_HIDE);
         ShowWindow(g_log, SW_SHOW);
         showTheme(false);
     } else {
-        // Theme panel — hide editor/log, show cards
         MoveWindow(g_editor, mainX, top, mainW, 1, TRUE);
         MoveWindow(g_log, mainX, top, mainW, 1, TRUE);
         ShowWindow(g_editor, SW_HIDE);
@@ -837,7 +901,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LOG: {
         wchar_t* s = (wchar_t*)lp;
         if (s && g_log) {
-            // Drop theme noise — never append to console
             if (!wcsstr(s, L"[theme]") && !wcsstr(s, L"[Theme]")) {
                 int n = GetWindowTextLengthW(g_log);
                 SendMessageW(g_log, EM_SETSEL, n, n);
@@ -963,17 +1026,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = (HDC)wp;
         RECT rc;
         GetClientRect(hwnd, &rc);
-        // full bg
         FillRect(hdc, &rc, g_brBg);
-        // sidebar strip
         RECT side{ 0, 54, 196, rc.bottom - 30 };
         FillRect(hdc, &side, g_brSide);
-        // top bar
         RECT top{ 0, 0, rc.right, 54 };
         HBRUSH topBr = CreateSolidBrush(RGB(14, 12, 22));
         FillRect(hdc, &top, topBr);
         DeleteObject(topBr);
-        // separator under title
         HPEN pen = CreatePen(PS_SOLID, 1, C_BORDER);
         HPEN old = (HPEN)SelectObject(hdc, pen);
         MoveToEx(hdc, 0, 53, nullptr);

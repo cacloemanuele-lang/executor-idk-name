@@ -80,14 +80,15 @@ static HANDLE    g_game = nullptr;
 static DWORD     g_pid  = 0;
 static uintptr_t g_base = 0;
 static size_t    g_modSize = 0;
+static uintptr_t g_datamodel = 0;
 
 namespace ExtOff {
     // version-c1f9d027352b4852 — from live .data scan (verify placeId in-game)
-    constexpr uintptr_t FakeDataModel_c1f9 = 0x6A2AEB8;
+    constexpr uintptr_t FakeDataModel_c1f9 = 0x86A9980; // heap DM hit, version-c1f9d027352b4852
     constexpr uintptr_t RealDataModel = 0x1F8;
     constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
     inline constexpr uintptr_t kFakeDM[] = {
-        0x6A2AEB8, // c1f9d027352b4852 scan hit
+        0x86A9980, // c1f9d027352b4852 .data scan (heap dm)
         0x8CA9CC8, 0x8D22868, 0x8E16368, 0x8F64F10, 0x7DCCD88,
         0x7A8F908, 0x81C2C38, 0x9C22AF8
     };
@@ -925,7 +926,7 @@ static bool PostScript(const std::string& script) {
 
 static void ExtClose() {
     if (g_game) { CloseHandle(g_game); g_game = nullptr; }
-    g_pid = 0; g_base = 0; g_modSize = 0; g_attached = false;
+    g_pid = 0; g_base = 0; g_modSize = 0; g_datamodel = 0; g_attached = false;
 }
 
 static uintptr_t ExtModuleBase(DWORD pid, const wchar_t* modName) {
@@ -1145,9 +1146,16 @@ static void AttachWorker() {
     }
 
     uintptr_t dm = ExtTryDataModel();
+    g_datamodel = dm;
     if (dm) {
         LogFmt(L"DataModel 0x%016llX", (unsigned long long)dm);
-        UILog(L"DataModel OK");
+        // dump a few fields to confirm layout
+        for (unsigned off = 0x180; off <= 0x1C0; off += 8) {
+            uint64_t v = 0;
+            ExtRead(dm + off, &v, sizeof(v));
+            if (v) LogFmt(L"  dm+0x%X = 0x%016llX (%llu)", off, (unsigned long long)v, (unsigned long long)v);
+        }
+        UILog(L"DataModel OK (heap)");
     } else {
         UILog(L"DataModel not resolved (join place / update ExtOff)");
         UILog(L"Attach still OK for external R/W");

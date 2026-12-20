@@ -76,6 +76,16 @@ static HBRUSH g_brBtn = nullptr;
 static std::wstring g_dllPath;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_attached{false};
+static HANDLE    g_game = nullptr;
+static DWORD     g_pid  = 0;
+static uintptr_t g_base = 0;
+
+namespace ExtOff {
+    // UPDATE these for your live Roblox build (sample was 0.742)
+    constexpr uintptr_t DataModelArbiter   = 0x9B1EF88;
+    constexpr uintptr_t ArbiterToDataModel = 0x1F8;
+}
+
 static int g_view = 3;
 static int g_pillOk = 0;
 static int g_theme = 0;
@@ -899,57 +909,108 @@ static bool PostScript(const std::string& script) {
     return memcmp(tag, "OKAY", 4) == 0 || memcmp(tag, "ERR!", 4) == 0;
 }
 
+
+static void ExtClose() {
+    if (g_game) { CloseHandle(g_game); g_game = nullptr; }
+    g_pid = 0; g_base = 0; g_attached = false;
+}
+
+static uintptr_t ExtModuleBase(DWORD pid, const wchar_t* modName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32W me{ sizeof(me) };
+    uintptr_t base = 0;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, modName) == 0) {
+                base = (uintptr_t)me.modBaseAddr;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+static bool ExtRead(uintptr_t addr, void* buf, size_t n) {
+    if (!g_game || !addr || !buf || !n) return false;
+    SIZE_T got = 0;
+    return ReadProcessMemory(g_game, (LPCVOID)addr, buf, n, &got) && got == n;
+}
+
+template<typename T>
+static T ExtReadT(uintptr_t addr) {
+    T v{};
+    ExtRead(addr, &v, sizeof(T));
+    return v;
+}
+
+static uintptr_t ExtTryDataModel() {
+    if (!g_base) return 0;
+    uintptr_t arbiter = ExtReadT<uintptr_t>(g_base + ExtOff::DataModelArbiter);
+    if (!arbiter || arbiter < 0x10000) return 0;
+    uintptr_t dm = ExtReadT<uintptr_t>(arbiter + ExtOff::ArbiterToDataModel);
+    if (!dm || dm < 0x10000) return 0;
+    return dm;
+}
+
 static void AttachWorker() {
     UIStatus(L"Attaching...");
-    UILog(L"--- Attach ---");
+    UILog(L"--- Attach (external) ---");
+    ExtClose();
+
     DWORD pid = FindProcess(L"RobloxPlayerBeta.exe");
     if (!pid) {
         UIStatus(L"Roblox not found");
-        UILog(L"Start Roblox and join a place");
+        UILog(L"Start Roblox, join a place, then Attach");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
     }
     LogFmt(L"PID %u", pid);
-    if (PingBridge()) {
-        g_attached = true;
-        UIStatus(L"Already attached");
-        UIPill(L"Attached", 1);
-        UILog(L"Pipe up");
-        PostMessageW(g_hwnd, WM_DONE, 1, 0);
-        return;
-    }
-    if (g_dllPath.empty() || GetFileAttributesW(g_dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        UIStatus(L"Astrix.dll missing");
-        UILog(L"Place Astrix.dll next to Astrix.exe");
+
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                            PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+    if (!hp)
+        hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    if (!hp) {
+        LogFmt(L"OpenProcess failed err=%u", GetLastError());
+        UIStatus(L"OpenProcess failed");
+        UILog(L"Run as admin if needed");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
     }
-    LogFmt(L"DLL %ls", g_dllPath.c_str());
-    if (!MapDllAsImage(pid, g_dllPath)) {
-        UIStatus(L"Inject failed");
+
+    uintptr_t base = ExtModuleBase(pid, L"RobloxPlayerBeta.exe");
+    if (!base) {
+        UILog(L"Module base not found");
+        CloseHandle(hp);
+        UIStatus(L"No module base");
         UIPill(L"Not attached", 0);
         PostMessageW(g_hwnd, WM_DONE, 0, 0);
         return;
     }
-    UIStatus(L"Waiting for pipe...");
-    bool ready = false;
-    for (int i = 0; i < 80 && !ready; i++) {
-        if (PingBridge()) ready = true;
-        else Sleep(100);
+    LogFmt(L"Base 0x%016llX", (unsigned long long)base);
+
+    g_game = hp;
+    g_pid = pid;
+    g_base = base;
+
+    uintptr_t dm = ExtTryDataModel();
+    if (dm) {
+        LogFmt(L"DataModel 0x%016llX", (unsigned long long)dm);
+        UILog(L"DataModel OK");
+    } else {
+        UILog(L"DataModel not resolved (join place / update ExtOff)");
+        UILog(L"Attach still OK for external R/W");
     }
-    if (!ready) {
-        UIStatus(L"Pipe not responding");
-        UILog(L"InitDll ran or died — check astrix_dll_log.txt");
-        UIPill(L"Not attached", 0);
-        PostMessageW(g_hwnd, WM_DONE, 0, 0);
-        return;
-    }
+
     g_attached = true;
-    UIStatus(L"Attached");
+    UIStatus(L"Attached (external)");
     UIPill(L"Attached", 1);
-    UILog(L"Pipe online");
+    if (g_btnExec) EnableWindow(g_btnExec, TRUE);
+    UILog(L"External attach ready — no DLL inject");
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
@@ -1501,7 +1562,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == ID_EXEC) {
-            if (!g_attached && !PingBridge()) { UILog(L"[err] Attach first"); return 0; }
+            if (!g_attached) { UILog(L"[err] Attach first"); return 0; }
             int n = GetWindowTextLengthW(g_editor);
             std::wstring w(n + 1, 0);
             GetWindowTextW(g_editor, &w[0], n + 1);

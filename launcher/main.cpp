@@ -1110,74 +1110,120 @@ static uintptr_t ExtTryDataModel() {
 }
 
 
-// Instance layout candidates for version-c1f9 (tuned as we learn)
+// Instance layout — version-f5a604 style + brute probe
 namespace InstOff {
-    inline constexpr uintptr_t kName[] = { 0xB0, 0x48, 0x70, 0x18, 0x28 };
-    inline constexpr uintptr_t kChildren[] = { 0x70, 0x78, 0x80, 0x60, 0x68 };
-    inline constexpr uintptr_t kClassDesc[] = { 0x18, 0x20, 0x10 };
-    inline constexpr uintptr_t kClassName[] = { 0x8, 0x0 }; // from ClassDescriptor
+    constexpr uintptr_t Name = 0xB0;          // often shared string*
+    constexpr uintptr_t NameAlt = 0x48;
+    constexpr uintptr_t NameAlt2 = 0x28;
+    constexpr uintptr_t ChildrenStart = 0x78; // vector begin
+    constexpr uintptr_t ChildrenEndOff = 0x8; // end = start_container+8? or ChildrenStart+8
+    constexpr uintptr_t Parent = 0x68;
+    constexpr uintptr_t ClassDescriptor = 0x18;
+    constexpr uintptr_t ClassNameInDesc = 0x8;
 }
 
-static std::wstring ExtReadRobloxString(uintptr_t strObj) {
-    // Roblox often: SSO or heap. Try pointer at +0 as cstring, or struct {ptr,cap,size}
-    if (!ExtLooksLikeHeapPtr(strObj) && !(strObj > g_base && g_modSize && strObj < g_base + g_modSize)) {
-        // maybe inline - not handled
-    }
-    // Try read as pointer to char
+static std::wstring ExtReadCString(uintptr_t addr, size_t maxLen = 96) {
+    if (!addr) return L"";
     char buf[128]{};
-    uintptr_t p = ExtReadU64(strObj);
-    if (ExtLooksLikeHeapPtr(p) || (g_base && p >= g_base && p < g_base + g_modSize)) {
-        ExtRead(p, buf, sizeof(buf) - 1);
-    } else {
-        ExtRead(strObj, buf, sizeof(buf) - 1);
-    }
+    size_t n = maxLen < 127 ? maxLen : 127;
+    if (!ExtRead(addr, buf, n)) return L"";
     std::wstring out;
-    for (int i = 0; i < 127 && buf[i]; i++) {
-        if ((unsigned char)buf[i] >= 32 && (unsigned char)buf[i] < 127)
-            out.push_back((wchar_t)buf[i]);
+    for (size_t i = 0; i < n && buf[i]; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c >= 32 && c < 127) out.push_back((wchar_t)c);
         else break;
     }
     return out;
 }
 
+// Roblox std::string-like / shared string probe
+static std::wstring ExtReadRobloxString(uintptr_t p) {
+    if (!p) return L"";
+    // 1) direct c-string in module or heap
+    std::wstring s = ExtReadCString(p);
+    if (s.size() >= 2 && s.size() < 80) return s;
+    // 2) pointer at +0
+    uintptr_t p0 = ExtReadU64(p);
+    if (p0) {
+        s = ExtReadCString(p0);
+        if (s.size() >= 2 && s.size() < 80) return s;
+    }
+    // 3) pointer at +0x10 (some string layouts)
+    uintptr_t p10 = ExtReadU64(p + 0x10);
+    if (p10) {
+        s = ExtReadCString(p10);
+        if (s.size() >= 2 && s.size() < 80) return s;
+    }
+    return L"";
+}
+
 static std::wstring ExtInstanceName(uintptr_t inst) {
     if (!ExtLooksLikeHeapPtr(inst)) return L"";
-    for (uintptr_t off : InstOff::kName) {
+    const uintptr_t nameOffs[] = {
+        InstOff::Name, InstOff::NameAlt, InstOff::NameAlt2,
+        0x8, 0x18, 0x20, 0x30, 0x38, 0x40, 0x50, 0x58, 0x60, 0x70, 0x88, 0x90, 0xA0, 0xA8, 0xB8, 0xC0
+    };
+    for (uintptr_t off : nameOffs) {
         uintptr_t sp = ExtReadU64(inst + off);
         std::wstring n = ExtReadRobloxString(sp);
-        if (n.size() >= 2 && n.size() < 64) return n;
-        n = ExtReadRobloxString(inst + off);
         if (n.size() >= 2 && n.size() < 64) return n;
     }
     return L"";
 }
 
+static void ExtDumpStructStrings(uintptr_t inst, uintptr_t from, uintptr_t to) {
+    for (uintptr_t off = from; off <= to; off += 8) {
+        uintptr_t p = ExtReadU64(inst + off);
+        if (!p) continue;
+        std::wstring s = ExtReadRobloxString(p);
+        if (s.size() >= 3 && s.size() < 64)
+            LogFmt(L"  str@+0x%X -> \"%s\"", (unsigned)off, s.c_str());
+    }
+}
+
 static void ExtDumpChildren(uintptr_t inst, int maxN) {
     if (!ExtLooksLikeHeapPtr(inst)) return;
-    for (uintptr_t coff : InstOff::kChildren) {
-        uintptr_t start = ExtReadU64(inst + coff);
+
+    UILog(L"Struct strings (name hunt):");
+    ExtDumpStructStrings(inst, 0x0, 0xC0);
+
+    // Try children vector: begin/end pairs
+    const uintptr_t childOffs[] = {
+        0x78, 0x70, 0x80, 0x60, 0x68, 0x88, 0x90, 0x98, 0xA0, 0x48, 0x50, 0x58
+    };
+    for (uintptr_t coff : childOffs) {
+        uintptr_t begin = ExtReadU64(inst + coff);
         uintptr_t end = ExtReadU64(inst + coff + 8);
-        if (!ExtLooksLikeHeapPtr(start) || end < start) continue;
-        size_t count = (size_t)((end - start) / 16); // often 16-byte entries
-        if (count == 0 || count > 512) {
-            count = (size_t)((end - start) / 8);
-            if (count == 0 || count > 512) continue;
+        if (!ExtLooksLikeHeapPtr(begin) || end <= begin) continue;
+        size_t bytes = (size_t)(end - begin);
+        if (bytes > 0x8000) continue;
+        // entry size 8 or 16
+        for (size_t stride : { (size_t)8, (size_t)16 }) {
+            size_t count = bytes / stride;
+            if (count == 0 || count > 256) continue;
+            int shown = 0;
+            for (size_t i = 0; i < count && shown < maxN; i++) {
+                uintptr_t child = ExtReadU64(begin + i * stride);
+                if (!ExtLooksLikeHeapPtr(child)) continue;
+                std::wstring name = ExtInstanceName(child);
+                if (name.empty()) {
+                    // try class-ish string
+                    uintptr_t cd = ExtReadU64(child + InstOff::ClassDescriptor);
+                    if (ExtLooksLikeHeapPtr(cd))
+                        name = ExtReadRobloxString(ExtReadU64(cd + InstOff::ClassNameInDesc));
+                }
+                if (name.empty()) continue;
+                if (shown == 0)
+                    LogFmt(L"Children @ +0x%X stride=%u count~%u", (unsigned)coff, (unsigned)stride, (unsigned)count);
+                LogFmt(L"  [%u] %s @0x%016llX", (unsigned)shown, name.c_str(), (unsigned long long)child);
+                shown++;
+            }
+            if (shown > 0) return;
         }
-        LogFmt(L"Children @ +0x%X count~%u", (unsigned)coff, (unsigned)count);
-        int shown = 0;
-        for (size_t i = 0; i < count && shown < maxN; i++) {
-            uintptr_t child = ExtReadU64(start + i * ((end - start) / count));
-            if (!ExtLooksLikeHeapPtr(child)) child = ExtReadU64(start + i * 16);
-            if (!ExtLooksLikeHeapPtr(child)) continue;
-            std::wstring name = ExtInstanceName(child);
-            if (name.empty()) continue;
-            LogFmt(L"  [%u] %s  @0x%016llX", (unsigned)shown, name.c_str(), (unsigned long long)child);
-            shown++;
-        }
-        if (shown) return;
     }
     UILog(L"Children walk: no list matched");
 }
+
 
 // External execute entry — bytecode pipeline hooks here later
 static bool ExternalExecute(const std::string& source) {

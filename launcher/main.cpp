@@ -972,6 +972,9 @@ static uintptr_t ExtReadU64(uintptr_t addr) {
     return v;
 }
 
+static std::wstring ExtInstanceName(uintptr_t inst);
+static std::wstring ExtReadRobloxString(uintptr_t p);
+
 static bool ExtLooksLikeAsciiQword(uint64_t v) {
     int printable = 0;
     for (int k = 0; k < 8; k++) {
@@ -981,133 +984,141 @@ static bool ExtLooksLikeAsciiQword(uint64_t v) {
     return printable >= 5;
 }
 
-static uintptr_t ExtTryDataModel() {
-    if (!g_base || !g_game) return 0;
-
-    auto scoreDm = [&](uintptr_t dm) -> int {
-        if (!ExtLooksLikeHeapPtr(dm)) return -1;
-        int score = 0;
-        // PlaceId candidates: prefer large integer, reject ascii
-        for (uintptr_t poff : { 0x1A0ull, 0x198ull, 0x1A8ull, 0x190ull, 0x168ull, 0x170ull }) {
-            uint64_t place = ExtReadU64(dm + poff);
-            if (ExtLooksLikeAsciiQword(place)) continue;
-            if (place > 100000 && place < 0x0000FFFFFFFFFFFFULL) {
-                score += 50;
-                LogFmt(L"  place? dm+0x%X = %llu", (unsigned)poff, (unsigned long long)place);
-            }
+// Find ASCII string in module, return RVA or 0
+static uintptr_t ExtFindModuleString(const char* needle) {
+    if (!g_base || !g_modSize || !needle) return 0;
+    const size_t nlen = strlen(needle);
+    const size_t chunk = 0x100000;
+    std::vector<char> buf(chunk + nlen);
+    for (size_t off = 0; off < g_modSize; off += chunk) {
+        size_t n = chunk + nlen;
+        if (off + n > g_modSize) n = g_modSize - off;
+        if (n < nlen) break;
+        if (!ExtRead(g_base + off, buf.data(), n)) continue;
+        for (size_t i = 0; i + nlen < n; i++) {
+            if (memcmp(buf.data() + i, needle, nlen) == 0)
+                return off + i;
         }
-        // Workspace / service ptrs often near 0x140-0x180
-        for (uintptr_t off = 0x120; off <= 0x200; off += 8) {
-            uintptr_t p = ExtReadU64(dm + off);
-            if (ExtLooksLikeHeapPtr(p)) score += 1;
-        }
-        // Reject if dominant ascii in 0x180-0x1B8 (path blob)
-        int asciiHits = 0;
-        for (uintptr_t off = 0x180; off <= 0x1B8; off += 8) {
-            if (ExtLooksLikeAsciiQword(ExtReadU64(dm + off))) asciiHits++;
-        }
-        if (asciiHits >= 4) score -= 40;
-        return score;
-    };
-
-    auto tryFake = [&](uintptr_t fake, const wchar_t* tag) -> uintptr_t {
-        if (!ExtLooksLikeHeapPtr(fake)) return 0;
-        uintptr_t bestDm = 0;
-        int bestScore = 10; // minimum threshold
-        for (uintptr_t off : ExtOff::kFakeToReal) {
-            uintptr_t dm = ExtReadU64(fake + off);
-            int sc = scoreDm(dm);
-            if (sc > bestScore) {
-                bestScore = sc;
-                bestDm = dm;
-                LogFmt(L"DataModel candidate %s fake+0x%X score=%d dm=0x%016llX",
-                       tag, (unsigned)off, sc, (unsigned long long)dm);
-            }
-        }
-        if (bestDm) {
-            LogFmt(L"DataModel pick %s score=%d dm=0x%016llX",
-                   tag, bestScore, (unsigned long long)bestDm);
-        }
-        return bestDm;
-    };
-
-    // 1) static RVA list
-    for (uintptr_t rva : ExtOff::kFakeDM) {
-        uintptr_t fake = ExtReadU64(g_base + rva);
-        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
-        if (uintptr_t dm = tryFake(fake, L"rva")) return dm;
     }
+    return 0;
+}
 
-    // 2) VisualEngine chains
-    for (uintptr_t rva : ExtOff::kVisualEngine) {
-        uintptr_t ve = ExtReadU64(g_base + rva);
-        LogFmt(L"[scan] VE base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)ve);
-        if (!ExtLooksLikeHeapPtr(ve)) continue;
-        uintptr_t fake = ExtReadU64(ve + ExtOff::VE_ToFakeDM);
-        LogFmt(L"[scan] VE+0xAF0 = 0x%016llX", (unsigned long long)fake);
-        if (uintptr_t dm = tryFake(fake, L"VE")) return dm;
-    }
-
-    // 3) .data scan - require score threshold
-    UILog(L"[scan] walking PE sections for FakeDataModel...");
+// Scan .data for a QWORD that equals target pointer
+static uintptr_t ExtFindPtrInData(uintptr_t target) {
+    if (!target || !g_base) return 0;
     IMAGE_DOS_HEADER dos{};
-    if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != 0x5A4D) return 0;
     IMAGE_NT_HEADERS64 nt{};
-    if (!ExtRead(g_base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
-    uintptr_t secAddr = g_base + dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    if (!ExtRead(g_base + dos.e_lfanew, &nt, sizeof(nt))) return 0;
+    uintptr_t secAddr = g_base + dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
     WORD nsec = nt.FileHeader.NumberOfSections;
-    if (nsec > 32) nsec = 32;
-
-    uintptr_t bestDm = 0;
-    int bestScore = 15;
-    uintptr_t bestRva = 0;
-
+    if (nsec > 24) nsec = 24;
     for (WORD si = 0; si < nsec; si++) {
         IMAGE_SECTION_HEADER sec{};
         if (!ExtRead(secAddr + si * sizeof(sec), &sec, sizeof(sec))) continue;
-        bool isData = (sec.Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
-        char name[9]{};
-        memcpy(name, sec.Name, 8);
-        if (!(isData || (name[0] == '.' && (name[1] == 'd' || name[1] == 'r')))) continue;
-
+        if (!(sec.Characteristics & IMAGE_SCN_MEM_WRITE) && !(sec.Characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA))
+            continue;
         uintptr_t start = g_base + sec.VirtualAddress;
         size_t size = sec.Misc.VirtualSize;
-        if (size > 0x400000) size = 0x400000;
-        LogFmt(L"[scan] section %S va=0x%X size=0x%X", name, sec.VirtualAddress, (unsigned)size);
-
+        if (size > 0x600000) size = 0x600000;
         const size_t chunk = 0x10000;
         std::vector<uint8_t> buf(chunk);
         for (size_t off = 0; off + 8 <= size; off += chunk) {
             size_t n = chunk;
             if (off + n > size) n = size - off;
-            if (n < 8) break;
             if (!ExtRead(start + off, buf.data(), n)) continue;
             for (size_t i = 0; i + 8 <= n; i += 8) {
-                uintptr_t fake = *reinterpret_cast<uintptr_t*>(buf.data() + i);
-                if (!ExtLooksLikeHeapPtr(fake)) continue;
-                for (uintptr_t foff : ExtOff::kFakeToReal) {
-                    uintptr_t dm = ExtReadU64(fake + foff);
-                    int sc = scoreDm(dm);
-                    if (sc > bestScore) {
-                        bestScore = sc;
-                        bestDm = dm;
-                        bestRva = (start + off + i) - g_base;
-                        LogFmt(L"[scan] better rva=0x%X fake+0x%X score=%d dm=0x%016llX",
-                               (unsigned)bestRva, (unsigned)foff, sc, (unsigned long long)dm);
-                    }
-                }
+                uintptr_t v = *reinterpret_cast<uintptr_t*>(buf.data() + i);
+                if (v == target) return (start + off + i) - g_base;
             }
         }
     }
-    if (bestDm) {
-        LogFmt(L"DataModel OK .data scan rva=0x%X score=%d dm=0x%016llX",
-               (unsigned)bestRva, bestScore, (unsigned long long)bestDm);
-        LogFmt(L"  put ExtOff FakeDM RVA = 0x%X", (unsigned)bestRva);
-        return bestDm;
-    }
-    UILog(L"[scan] no high-score DataModel");
     return 0;
 }
+
+static uintptr_t ExtTryDataModelFromJobs() {
+    UILog(L"[scan] job-name DataModel (WaitingHybridScriptsJob)...");
+    uintptr_t strRva = ExtFindModuleString("WaitingHybridScriptsJob");
+    if (!strRva) {
+        UILog(L"[scan] WaitingHybridScriptsJob string not in module");
+        return 0;
+    }
+    uintptr_t strAddr = g_base + strRva;
+    LogFmt(L"[scan] job string @ 0x%016llX (rva 0x%X)", (unsigned long long)strAddr, (unsigned)strRva);
+
+    // Scan process heap regions for pointers to strAddr (job objects)
+    // Limited: scan module .data for ptr to string first (static job name refs)
+    uintptr_t refRva = ExtFindPtrInData(strAddr);
+    if (refRva)
+        LogFmt(L"[scan] static ptr to job name @ rva 0x%X", (unsigned)refRva);
+
+    // Walk possible job object: many builds store name ptr at job+0x18
+    // We need heap scan for QWORD == strAddr — use VirtualQueryEx style via Toolhelp is hard;
+    // instead scan a few GB of process with ReadProcessMemory in committed regions is heavy.
+    // Practical approach: read FakeDataModel candidates and require child string "Workspace"
+
+    // Secondary: try known FakeDM and validate by finding "Workspace" in child names via brute
+    return 0; // filled by caller path below
+}
+
+static uintptr_t ExtTryDataModel() {
+    if (!g_base || !g_game) return 0;
+
+    // --- Primary for version-c1f9: FakeDM @ 0x86A9980, field 0x1F0 / 0x1F8 ---
+    // Validate: object should lead to a child/service named Workspace via struct scan
+    auto validateDm = [&](uintptr_t dm) -> bool {
+        if (!ExtLooksLikeHeapPtr(dm)) return false;
+        // Brute: any ptr in first 0x300 bytes of dm that points to heap object whose name reads Workspace/Game/Players
+        for (uintptr_t off = 0; off <= 0x300; off += 8) {
+            uintptr_t p = ExtReadU64(dm + off);
+            if (!ExtLooksLikeHeapPtr(p)) continue;
+            std::wstring n = ExtInstanceName(p);
+            if (n == L"Workspace" || n == L"Players" || n == L"Lighting" || n == L"ReplicatedStorage") {
+                LogFmt(L"  validate: dm+0x%X -> %s", (unsigned)off, n.c_str());
+                return true;
+            }
+            // one more level
+            for (uintptr_t off2 = 0; off2 <= 0xC0; off2 += 8) {
+                uintptr_t p2 = ExtReadU64(p + off2);
+                if (!ExtLooksLikeHeapPtr(p2)) continue;
+                n = ExtInstanceName(p2);
+                if (n == L"Workspace" || n == L"Players") {
+                    LogFmt(L"  validate: dm+0x%X>+0x%X -> %s", (unsigned)off, (unsigned)off2, n.c_str());
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    for (uintptr_t rva : ExtOff::kFakeDM) {
+        uintptr_t fake = ExtReadU64(g_base + rva);
+        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
+        if (!ExtLooksLikeHeapPtr(fake)) continue;
+        for (uintptr_t off : ExtOff::kFakeToReal) {
+            uintptr_t dm = ExtReadU64(fake + off);
+            if (!ExtLooksLikeHeapPtr(dm)) continue;
+            LogFmt(L"[scan] try dm fake+0x%X = 0x%016llX", (unsigned)off, (unsigned long long)dm);
+            if (validateDm(dm)) {
+                LogFmt(L"DataModel VALIDATED rva=0x%X fake+0x%X dm=0x%016llX",
+                       (unsigned)rva, (unsigned)off, (unsigned long long)dm);
+                return dm;
+            }
+        }
+    }
+
+    // Job string present?
+    uintptr_t strRva = ExtFindModuleString("WaitingHybridScriptsJob");
+    if (strRva)
+        LogFmt(L"[scan] WaitingHybridScriptsJob rva=0x%X", (unsigned)strRva);
+    else
+        UILog(L"[scan] WaitingHybridScriptsJob not found");
+
+    // Last resort: previous high-score path without Workspace validation
+    UILog(L"[scan] no Workspace-validated DataModel");
+    return 0;
+}
+
 
 
 // Instance layout — version-f5a604 style + brute probe

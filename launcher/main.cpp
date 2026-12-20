@@ -81,19 +81,18 @@ static DWORD     g_pid  = 0;
 static uintptr_t g_base = 0;
 
 namespace ExtOff {
-    // Candidate FakeDataModel *module RVAs* (base + rva -> ptr). First match wins.
-    // Update from a dump for your exact version-XXXXXXXX when you have one.
+    // version-2c6fd5e09aaf4cfa public external offsets
+    constexpr uintptr_t FakeDataModel = 0x8E16368;
+    constexpr uintptr_t VisualEngine  = 0x8896B98;
+    constexpr uintptr_t TaskScheduler = 0x8DA5D98;
+    constexpr uintptr_t RealDataModel = 0x1F8;   // FakeDataModel -> DataModel
+    constexpr uintptr_t VE_ToFakeDM   = 0xAF0;   // VisualEngine -> FakeDataModel*
+    // extra FakeDM module RVAs to try
     inline constexpr uintptr_t kFakeDM[] = {
-        0x8F64F10, // recent public dump sample
-        0x7A8F908,
-        0x8E16368, // older Tracker session
-        0x81C2C38,
-        0x61C7538,
-        0x9B1EF88, // legacy arbiter-style
+        0x8E16368, 0x8F64F10, 0x7A8F908, 0x81C2C38, 0x61C7538
     };
-    // FakeDataModel object -> real DataModel field candidates
     inline constexpr uintptr_t kFakeToReal[] = {
-        0x1F8, 0x1C0, 0x1B8, 0x190, 0x1A8, 0x200
+        0x1F8, 0x1C0, 0x1B8, 0x1F0, 0x190, 0x200
     };
 }
 
@@ -961,26 +960,54 @@ static bool ExtLooksLikeHeapPtr(uintptr_t p) {
 }
 
 // Try common FakeDataModel chains; log which RVA pair worked.
+static bool ExtLooksLikeHeapPtr(uintptr_t p) {
+    return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
+}
+
+static uintptr_t ExtReadU64(uintptr_t addr) {
+    uintptr_t v = 0;
+    ExtRead(addr, &v, sizeof(v));
+    return v;
+}
+
 static uintptr_t ExtTryDataModel() {
     if (!g_base || !g_game) return 0;
 
+    // 1) FakeDataModel pointer candidates at module RVA
     for (uintptr_t rva : ExtOff::kFakeDM) {
-        uintptr_t fake = 0;
-        if (!ExtRead(g_base + rva, &fake, sizeof(fake))) continue;
+        uintptr_t fake = ExtReadU64(g_base + rva);
+        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
         if (!ExtLooksLikeHeapPtr(fake)) continue;
-
         for (uintptr_t off : ExtOff::kFakeToReal) {
-            uintptr_t dm = 0;
-            if (!ExtRead(fake + off, &dm, sizeof(dm))) continue;
+            uintptr_t dm = ExtReadU64(fake + off);
             if (!ExtLooksLikeHeapPtr(dm)) continue;
-
-            // Weak sanity: placeId-ish field sometimes at +0x198 / +0x1A0 — optional
-            LogFmt(L"DataModel via base+0x%X -> fake+0x%X", (unsigned)rva, (unsigned)off);
-            LogFmt(L"  fake=0x%016llX dm=0x%016llX",
-                   (unsigned long long)fake, (unsigned long long)dm);
+            LogFmt(L"DataModel OK base+0x%X fake+0x%X dm=0x%016llX",
+                   (unsigned)rva, (unsigned)off, (unsigned long long)dm);
             return dm;
         }
     }
+
+    // 2) VisualEngine -> +0xAF0 -> FakeDM -> +0x1F8
+    uintptr_t ve = ExtReadU64(g_base + ExtOff::VisualEngine);
+    LogFmt(L"[scan] VisualEngine base+0x%X = 0x%016llX",
+           (unsigned)ExtOff::VisualEngine, (unsigned long long)ve);
+    if (ExtLooksLikeHeapPtr(ve)) {
+        uintptr_t fake = ExtReadU64(ve + ExtOff::VE_ToFakeDM);
+        LogFmt(L"[scan] VE+0xAF0 = 0x%016llX", (unsigned long long)fake);
+        if (ExtLooksLikeHeapPtr(fake)) {
+            for (uintptr_t off : ExtOff::kFakeToReal) {
+                uintptr_t dm = ExtReadU64(fake + off);
+                if (!ExtLooksLikeHeapPtr(dm)) continue;
+                LogFmt(L"DataModel OK via VE fake+0x%X dm=0x%016llX",
+                       (unsigned)off, (unsigned long long)dm);
+                return dm;
+            }
+        }
+    }
+
+    uintptr_t ts = ExtReadU64(g_base + ExtOff::TaskScheduler);
+    LogFmt(L"[scan] TaskScheduler base+0x%X = 0x%016llX",
+           (unsigned)ExtOff::TaskScheduler, (unsigned long long)ts);
     return 0;
 }
 
@@ -1022,6 +1049,12 @@ static void AttachWorker() {
         return;
     }
     LogFmt(L"Base 0x%016llX", (unsigned long long)base);
+    {
+        wchar_t ipath[MAX_PATH]{};
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(hp, 0, ipath, &n))
+            LogFmt(L"Path %ls", ipath);
+    }
 
     g_game = hp;
     g_pid = pid;

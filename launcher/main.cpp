@@ -1107,14 +1107,83 @@ static uintptr_t ExtTryDataModel() {
         }
     }
 
-    // Job string present?
     uintptr_t strRva = ExtFindModuleString("WaitingHybridScriptsJob");
-    if (strRva)
-        LogFmt(L"[scan] WaitingHybridScriptsJob rva=0x%X", (unsigned)strRva);
-    else
+    if (!strRva) {
         UILog(L"[scan] WaitingHybridScriptsJob not found");
+        UILog(L"[scan] no Workspace-validated DataModel");
+        return 0;
+    }
+    LogFmt(L"[scan] WaitingHybridScriptsJob rva=0x%X", (unsigned)strRva);
+    uintptr_t strAddr = g_base + strRva;
 
-    // Last resort: previous high-score path without Workspace validation
+    // Scan remote committed memory for QWORDs equal to strAddr (job name pointers)
+    UILog(L"[scan] heap scan for job name pointers (may take a bit)...");
+    uintptr_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    int hits = 0;
+    uintptr_t foundDm = 0;
+    const uintptr_t nameOffs[] = { 0x18, 0x20, 0x10, 0x28, 0x30, 0x38, 0x40, 0x48, 0x0, 0x8 };
+    const uintptr_t dmOffs[] = { 0x1B8, 0x1C0, 0x1A8, 0x198, 0x190, 0x1D0, 0x1E0, 0x1F0, 0x200, 0x208, 0xB0, 0xB8, 0xC0, 0x140, 0x150, 0x160, 0x168, 0x170, 0x178, 0x180 };
+
+    while (VirtualQueryEx(g_game, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uintptr_t base = (uintptr_t)mbi.BaseAddress;
+        size_t size = mbi.RegionSize;
+        addr = base + size;
+        if (addr < base) break; // overflow
+
+        if (mbi.State != MEM_COMMIT) continue;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) continue;
+        // skip image (module) — we want heap
+        if (mbi.Type == MEM_IMAGE) continue;
+        if (size > 0x400000) size = 0x400000; // cap region
+
+        std::vector<uint8_t> buf(size);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(g_game, (LPCVOID)base, buf.data(), size, &got) || got < 8)
+            continue;
+
+        for (size_t off = 0; off + 8 <= got; off += 8) {
+            uintptr_t v = *reinterpret_cast<uintptr_t*>(buf.data() + off);
+            if (v != strAddr) continue;
+
+            // Possible job object: name field at job+nameOff => this address is job+nameOff
+            uintptr_t fieldAddr = base + off;
+            hits++;
+            if (hits <= 5)
+                LogFmt(L"[scan] job name ptr hit @ 0x%016llX", (unsigned long long)fieldAddr);
+
+            for (uintptr_t noff : nameOffs) {
+                uintptr_t job = fieldAddr - noff;
+                if (job > fieldAddr) continue; // underflow
+                for (uintptr_t doff : dmOffs) {
+                    uintptr_t dm = ExtReadU64(job + doff);
+                    if (!ExtLooksLikeHeapPtr(dm)) continue;
+                    if (validateDm(dm)) {
+                        LogFmt(L"DataModel via job job+0x%X name+0x%X dm=0x%016llX",
+                               (unsigned)doff, (unsigned)noff, (unsigned long long)dm);
+                        return dm;
+                    }
+                    // also try one deref
+                    uintptr_t dm2 = ExtReadU64(dm + 0x1F0);
+                    if (ExtLooksLikeHeapPtr(dm2) && validateDm(dm2)) {
+                        LogFmt(L"DataModel via job deref dm=0x%016llX", (unsigned long long)dm2);
+                        return dm2;
+                    }
+                    dm2 = ExtReadU64(dm + 0x1F8);
+                    if (ExtLooksLikeHeapPtr(dm2) && validateDm(dm2)) {
+                        LogFmt(L"DataModel via job deref+0x1F8 dm=0x%016llX", (unsigned long long)dm2);
+                        return dm2;
+                    }
+                }
+            }
+            if (hits > 200) {
+                UILog(L"[scan] too many job name hits, stopping");
+                goto done_scan;
+            }
+        }
+    }
+done_scan:
+    LogFmt(L"[scan] job name hits=%d", hits);
     UILog(L"[scan] no Workspace-validated DataModel");
     return 0;
 }

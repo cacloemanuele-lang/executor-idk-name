@@ -81,18 +81,18 @@ static DWORD     g_pid  = 0;
 static uintptr_t g_base = 0;
 
 namespace ExtOff {
-    // version-2c6fd5e09aaf4cfa public external offsets
-    constexpr uintptr_t FakeDataModel = 0x8E16368;
-    constexpr uintptr_t VisualEngine  = 0x8896B98;
-    constexpr uintptr_t TaskScheduler = 0x8DA5D98;
-    constexpr uintptr_t RealDataModel = 0x1F8;   // FakeDataModel -> DataModel
-    constexpr uintptr_t VE_ToFakeDM   = 0xAF0;   // VisualEngine -> FakeDataModel*
-    // extra FakeDM module RVAs to try
+    // User build: version-c1f9d027352b4852 — no public dump; candidates from nearby builds
+    constexpr uintptr_t RealDataModel = 0x1F8;
+    constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
     inline constexpr uintptr_t kFakeDM[] = {
-        0x8E16368, 0x8F64F10, 0x7A8F908, 0x81C2C38, 0x61C7538
+        0x8CA9CC8, 0x8D22868, 0x8E16368, 0x8F64F10, 0x7DCCD88,
+        0x7A8F908, 0x81C2C38, 0x9C22AF8
+    };
+    inline constexpr uintptr_t kVisualEngine[] = {
+        0x82E2128, 0x8351408, 0x84F8808, 0x8896B98, 0x8E878F8
     };
     inline constexpr uintptr_t kFakeToReal[] = {
-        0x1F8, 0x1C0, 0x1B8, 0x1F0, 0x190, 0x200
+        0x1F8, 0x1D0, 0x1C0, 0x1B8, 0x1F0, 0x190, 0x200
     };
 }
 
@@ -968,41 +968,107 @@ static uintptr_t ExtReadU64(uintptr_t addr) {
 static uintptr_t ExtTryDataModel() {
     if (!g_base || !g_game) return 0;
 
-    // 1) FakeDataModel pointer candidates at module RVA
-    for (uintptr_t rva : ExtOff::kFakeDM) {
-        uintptr_t fake = ExtReadU64(g_base + rva);
-        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
-        if (!ExtLooksLikeHeapPtr(fake)) continue;
+    auto tryFake = [&](uintptr_t fake, const wchar_t* tag) -> uintptr_t {
+        if (!ExtLooksLikeHeapPtr(fake)) return 0;
         for (uintptr_t off : ExtOff::kFakeToReal) {
             uintptr_t dm = ExtReadU64(fake + off);
             if (!ExtLooksLikeHeapPtr(dm)) continue;
-            LogFmt(L"DataModel OK base+0x%X fake+0x%X dm=0x%016llX",
-                   (unsigned)rva, (unsigned)off, (unsigned long long)dm);
+            // Prefer DataModel with non-zero PlaceId-ish field (common ~0x198..0x1A8)
+            for (uintptr_t poff : { 0x1A0ull, 0x198ull, 0x1A8ull, 0x190ull }) {
+                uint64_t place = ExtReadU64(dm + poff);
+                if (place > 1000 && place < 0x0000FFFFFFFFFFFFULL) {
+                    LogFmt(L"DataModel OK %s fake+0x%X place@+0x%X=%llu dm=0x%016llX",
+                           tag, (unsigned)off, (unsigned)poff,
+                           (unsigned long long)place, (unsigned long long)dm);
+                    return dm;
+                }
+            }
+            // accept first heap dm even without placeId
+            LogFmt(L"DataModel candidate %s fake+0x%X dm=0x%016llX",
+                   tag, (unsigned)off, (unsigned long long)dm);
             return dm;
         }
+        return 0;
+    };
+
+    // 1) static RVA list
+    for (uintptr_t rva : ExtOff::kFakeDM) {
+        uintptr_t fake = ExtReadU64(g_base + rva);
+        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
+        if (uintptr_t dm = tryFake(fake, L"rva")) return dm;
     }
 
-    // 2) VisualEngine -> +0xAF0 -> FakeDM -> +0x1F8
-    uintptr_t ve = ExtReadU64(g_base + ExtOff::VisualEngine);
-    LogFmt(L"[scan] VisualEngine base+0x%X = 0x%016llX",
-           (unsigned)ExtOff::VisualEngine, (unsigned long long)ve);
-    if (ExtLooksLikeHeapPtr(ve)) {
+    // 2) VisualEngine chains
+    for (uintptr_t rva : ExtOff::kVisualEngine) {
+        uintptr_t ve = ExtReadU64(g_base + rva);
+        LogFmt(L"[scan] VE base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)ve);
+        if (!ExtLooksLikeHeapPtr(ve)) continue;
         uintptr_t fake = ExtReadU64(ve + ExtOff::VE_ToFakeDM);
         LogFmt(L"[scan] VE+0xAF0 = 0x%016llX", (unsigned long long)fake);
-        if (ExtLooksLikeHeapPtr(fake)) {
-            for (uintptr_t off : ExtOff::kFakeToReal) {
-                uintptr_t dm = ExtReadU64(fake + off);
-                if (!ExtLooksLikeHeapPtr(dm)) continue;
-                LogFmt(L"DataModel OK via VE fake+0x%X dm=0x%016llX",
-                       (unsigned)off, (unsigned long long)dm);
+        if (uintptr_t dm = tryFake(fake, L"VE")) return dm;
+    }
+
+    // 3) Scan module .data for FakeDataModel-like pointers (slow but version-proof)
+    UILog(L"[scan] walking PE sections for FakeDataModel...");
+    IMAGE_DOS_HEADER dos{};
+    if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        UILog(L"[scan] bad DOS header");
+        return 0;
+    }
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ExtRead(g_base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) {
+        UILog(L"[scan] bad NT header");
+        return 0;
+    }
+    uintptr_t secAddr = g_base + dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    WORD nsec = nt.FileHeader.NumberOfSections;
+    if (nsec > 32) nsec = 32;
+
+    for (WORD si = 0; si < nsec; si++) {
+        IMAGE_SECTION_HEADER sec{};
+        if (!ExtRead(secAddr + si * sizeof(sec), &sec, sizeof(sec))) continue;
+        // prefer writable data-ish sections
+        bool isData = (sec.Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+        char name[9]{};
+        memcpy(name, sec.Name, 8);
+        if (!(isData || name[0] == '.' && (name[1]=='d'||name[1]=='r'))) continue;
+
+        uintptr_t start = g_base + sec.VirtualAddress;
+        size_t size = sec.Misc.VirtualSize;
+        if (size > 0x400000) size = 0x400000; // cap 4MB per section
+        LogFmt(L"[scan] section %S va=0x%X size=0x%X", name, sec.VirtualAddress, (unsigned)size);
+
+        const size_t chunk = 0x10000;
+        std::vector<uint8_t> buf(chunk);
+        int hits = 0;
+        for (size_t off = 0; off + 8 <= size; off += chunk) {
+            size_t n = chunk;
+            if (off + n > size) n = size - off;
+            if (n < 8) break;
+            if (!ExtRead(start + off, buf.data(), n)) continue;
+            for (size_t i = 0; i + 8 <= n; i += 8) {
+                uintptr_t fake = *reinterpret_cast<uintptr_t*>(buf.data() + i);
+                if (!ExtLooksLikeHeapPtr(fake)) continue;
+                // quick: real dm field
+                uintptr_t dm = ExtReadU64(fake + 0x1F8);
+                if (!ExtLooksLikeHeapPtr(dm)) {
+                    dm = ExtReadU64(fake + 0x1C0);
+                    if (!ExtLooksLikeHeapPtr(dm)) continue;
+                }
+                uint64_t place = ExtReadU64(dm + 0x1A0);
+                if (place < 1000 || place > 0x0000FFFFFFFFFFFFULL) {
+                    place = ExtReadU64(dm + 0x198);
+                    if (place < 1000 || place > 0x0000FFFFFFFFFFFFULL) continue;
+                }
+                uintptr_t rva = (start + off + i) - g_base;
+                LogFmt(L"DataModel OK .data scan rva=0x%X dm=0x%016llX place=%llu",
+                       (unsigned)rva, (unsigned long long)dm, (unsigned long long)place);
+                LogFmt(L"  put ExtOff FakeDM RVA = 0x%X", (unsigned)rva);
                 return dm;
             }
         }
     }
-
-    uintptr_t ts = ExtReadU64(g_base + ExtOff::TaskScheduler);
-    LogFmt(L"[scan] TaskScheduler base+0x%X = 0x%016llX",
-           (unsigned)ExtOff::TaskScheduler, (unsigned long long)ts);
+    UILog(L"[scan] no DataModel candidate with PlaceId");
     return 0;
 }
 

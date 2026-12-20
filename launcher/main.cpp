@@ -81,9 +81,20 @@ static DWORD     g_pid  = 0;
 static uintptr_t g_base = 0;
 
 namespace ExtOff {
-    // UPDATE these for your live Roblox build (sample was 0.742)
-    constexpr uintptr_t DataModelArbiter   = 0x9B1EF88;
-    constexpr uintptr_t ArbiterToDataModel = 0x1F8;
+    // Candidate FakeDataModel *module RVAs* (base + rva -> ptr). First match wins.
+    // Update from a dump for your exact version-XXXXXXXX when you have one.
+    inline constexpr uintptr_t kFakeDM[] = {
+        0x8F64F10, // recent public dump sample
+        0x7A8F908,
+        0x8E16368, // older Tracker session
+        0x81C2C38,
+        0x61C7538,
+        0x9B1EF88, // legacy arbiter-style
+    };
+    // FakeDataModel object -> real DataModel field candidates
+    inline constexpr uintptr_t kFakeToReal[] = {
+        0x1F8, 0x1C0, 0x1B8, 0x190, 0x1A8, 0x200
+    };
 }
 
 static int g_view = 3;
@@ -945,13 +956,32 @@ static T ExtReadT(uintptr_t addr) {
     return v;
 }
 
+static bool ExtLooksLikeHeapPtr(uintptr_t p) {
+    return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
+}
+
+// Try common FakeDataModel chains; log which RVA pair worked.
 static uintptr_t ExtTryDataModel() {
-    if (!g_base) return 0;
-    uintptr_t arbiter = ExtReadT<uintptr_t>(g_base + ExtOff::DataModelArbiter);
-    if (!arbiter || arbiter < 0x10000) return 0;
-    uintptr_t dm = ExtReadT<uintptr_t>(arbiter + ExtOff::ArbiterToDataModel);
-    if (!dm || dm < 0x10000) return 0;
-    return dm;
+    if (!g_base || !g_game) return 0;
+
+    for (uintptr_t rva : ExtOff::kFakeDM) {
+        uintptr_t fake = 0;
+        if (!ExtRead(g_base + rva, &fake, sizeof(fake))) continue;
+        if (!ExtLooksLikeHeapPtr(fake)) continue;
+
+        for (uintptr_t off : ExtOff::kFakeToReal) {
+            uintptr_t dm = 0;
+            if (!ExtRead(fake + off, &dm, sizeof(dm))) continue;
+            if (!ExtLooksLikeHeapPtr(dm)) continue;
+
+            // Weak sanity: placeId-ish field sometimes at +0x198 / +0x1A0 — optional
+            LogFmt(L"DataModel via base+0x%X -> fake+0x%X", (unsigned)rva, (unsigned)off);
+            LogFmt(L"  fake=0x%016llX dm=0x%016llX",
+                   (unsigned long long)fake, (unsigned long long)dm);
+            return dm;
+        }
+    }
+    return 0;
 }
 
 static void AttachWorker() {

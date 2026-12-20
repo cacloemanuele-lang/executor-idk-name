@@ -972,30 +972,63 @@ static uintptr_t ExtReadU64(uintptr_t addr) {
     return v;
 }
 
+static bool ExtLooksLikeAsciiQword(uint64_t v) {
+    int printable = 0;
+    for (int k = 0; k < 8; k++) {
+        unsigned char c = (unsigned char)(v >> (k * 8));
+        if (c >= 0x20 && c < 0x7F) printable++;
+    }
+    return printable >= 5;
+}
+
 static uintptr_t ExtTryDataModel() {
     if (!g_base || !g_game) return 0;
 
+    auto scoreDm = [&](uintptr_t dm) -> int {
+        if (!ExtLooksLikeHeapPtr(dm)) return -1;
+        int score = 0;
+        // PlaceId candidates: prefer large integer, reject ascii
+        for (uintptr_t poff : { 0x1A0ull, 0x198ull, 0x1A8ull, 0x190ull, 0x168ull, 0x170ull }) {
+            uint64_t place = ExtReadU64(dm + poff);
+            if (ExtLooksLikeAsciiQword(place)) continue;
+            if (place > 100000 && place < 0x0000FFFFFFFFFFFFULL) {
+                score += 50;
+                LogFmt(L"  place? dm+0x%X = %llu", (unsigned)poff, (unsigned long long)place);
+            }
+        }
+        // Workspace / service ptrs often near 0x140-0x180
+        for (uintptr_t off = 0x120; off <= 0x200; off += 8) {
+            uintptr_t p = ExtReadU64(dm + off);
+            if (ExtLooksLikeHeapPtr(p)) score += 1;
+        }
+        // Reject if dominant ascii in 0x180-0x1B8 (path blob)
+        int asciiHits = 0;
+        for (uintptr_t off = 0x180; off <= 0x1B8; off += 8) {
+            if (ExtLooksLikeAsciiQword(ExtReadU64(dm + off))) asciiHits++;
+        }
+        if (asciiHits >= 4) score -= 40;
+        return score;
+    };
+
     auto tryFake = [&](uintptr_t fake, const wchar_t* tag) -> uintptr_t {
         if (!ExtLooksLikeHeapPtr(fake)) return 0;
+        uintptr_t bestDm = 0;
+        int bestScore = 10; // minimum threshold
         for (uintptr_t off : ExtOff::kFakeToReal) {
             uintptr_t dm = ExtReadU64(fake + off);
-            if (!ExtLooksLikeHeapPtr(dm)) continue;
-            // Prefer DataModel with non-zero PlaceId-ish field (common ~0x198..0x1A8)
-            for (uintptr_t poff : { 0x1A0ull, 0x198ull, 0x1A8ull, 0x190ull }) {
-                uint64_t place = ExtReadU64(dm + poff);
-                if (place > 1000 && place < 0x0000FFFFFFFFFFFFULL) {
-                    LogFmt(L"DataModel OK %s fake+0x%X place@+0x%X=%llu dm=0x%016llX",
-                           tag, (unsigned)off, (unsigned)poff,
-                           (unsigned long long)place, (unsigned long long)dm);
-                    return dm;
-                }
+            int sc = scoreDm(dm);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestDm = dm;
+                LogFmt(L"DataModel candidate %s fake+0x%X score=%d dm=0x%016llX",
+                       tag, (unsigned)off, sc, (unsigned long long)dm);
             }
-            // accept first heap dm even without placeId
-            LogFmt(L"DataModel candidate %s fake+0x%X dm=0x%016llX",
-                   tag, (unsigned)off, (unsigned long long)dm);
-            return dm;
         }
-        return 0;
+        if (bestDm) {
+            LogFmt(L"DataModel pick %s score=%d dm=0x%016llX",
+                   tag, bestScore, (unsigned long long)bestDm);
+        }
+        return bestDm;
     };
 
     // 1) static RVA list
@@ -1015,39 +1048,35 @@ static uintptr_t ExtTryDataModel() {
         if (uintptr_t dm = tryFake(fake, L"VE")) return dm;
     }
 
-    // 3) Scan module .data for FakeDataModel-like pointers (slow but version-proof)
+    // 3) .data scan — require score threshold
     UILog(L"[scan] walking PE sections for FakeDataModel...");
     IMAGE_DOS_HEADER dos{};
-    if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        UILog(L"[scan] bad DOS header");
-        return 0;
-    }
+    if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
     IMAGE_NT_HEADERS64 nt{};
-    if (!ExtRead(g_base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) {
-        UILog(L"[scan] bad NT header");
-        return 0;
-    }
+    if (!ExtRead(g_base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
     uintptr_t secAddr = g_base + dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
     WORD nsec = nt.FileHeader.NumberOfSections;
     if (nsec > 32) nsec = 32;
 
+    uintptr_t bestDm = 0;
+    int bestScore = 15;
+    uintptr_t bestRva = 0;
+
     for (WORD si = 0; si < nsec; si++) {
         IMAGE_SECTION_HEADER sec{};
         if (!ExtRead(secAddr + si * sizeof(sec), &sec, sizeof(sec))) continue;
-        // prefer writable data-ish sections
         bool isData = (sec.Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
         char name[9]{};
         memcpy(name, sec.Name, 8);
-        if (!(isData || name[0] == '.' && (name[1]=='d'||name[1]=='r'))) continue;
+        if (!(isData || (name[0] == '.' && (name[1] == 'd' || name[1] == 'r')))) continue;
 
         uintptr_t start = g_base + sec.VirtualAddress;
         size_t size = sec.Misc.VirtualSize;
-        if (size > 0x400000) size = 0x400000; // cap 4MB per section
+        if (size > 0x400000) size = 0x400000;
         LogFmt(L"[scan] section %S va=0x%X size=0x%X", name, sec.VirtualAddress, (unsigned)size);
 
         const size_t chunk = 0x10000;
         std::vector<uint8_t> buf(chunk);
-        int hits = 0;
         for (size_t off = 0; off + 8 <= size; off += chunk) {
             size_t n = chunk;
             if (off + n > size) n = size - off;
@@ -1056,26 +1085,27 @@ static uintptr_t ExtTryDataModel() {
             for (size_t i = 0; i + 8 <= n; i += 8) {
                 uintptr_t fake = *reinterpret_cast<uintptr_t*>(buf.data() + i);
                 if (!ExtLooksLikeHeapPtr(fake)) continue;
-                // quick: real dm field
-                uintptr_t dm = ExtReadU64(fake + 0x1F8);
-                if (!ExtLooksLikeHeapPtr(dm)) {
-                    dm = ExtReadU64(fake + 0x1C0);
-                    if (!ExtLooksLikeHeapPtr(dm)) continue;
+                for (uintptr_t foff : ExtOff::kFakeToReal) {
+                    uintptr_t dm = ExtReadU64(fake + foff);
+                    int sc = scoreDm(dm);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestDm = dm;
+                        bestRva = (start + off + i) - g_base;
+                        LogFmt(L"[scan] better rva=0x%X fake+0x%X score=%d dm=0x%016llX",
+                               (unsigned)bestRva, (unsigned)foff, sc, (unsigned long long)dm);
+                    }
                 }
-                uint64_t place = ExtReadU64(dm + 0x1A0);
-                if (place < 1000 || place > 0x0000FFFFFFFFFFFFULL) {
-                    place = ExtReadU64(dm + 0x198);
-                    if (place < 1000 || place > 0x0000FFFFFFFFFFFFULL) continue;
-                }
-                uintptr_t rva = (start + off + i) - g_base;
-                LogFmt(L"DataModel OK .data scan rva=0x%X dm=0x%016llX place=%llu",
-                       (unsigned)rva, (unsigned long long)dm, (unsigned long long)place);
-                LogFmt(L"  put ExtOff FakeDM RVA = 0x%X", (unsigned)rva);
-                return dm;
             }
         }
     }
-    UILog(L"[scan] no DataModel candidate with PlaceId");
+    if (bestDm) {
+        LogFmt(L"DataModel OK .data scan rva=0x%X score=%d dm=0x%016llX",
+               (unsigned)bestRva, bestScore, (unsigned long long)bestDm);
+        LogFmt(L"  put ExtOff FakeDM RVA = 0x%X", (unsigned)bestRva);
+        return bestDm;
+    }
+    UILog(L"[scan] no high-score DataModel");
     return 0;
 }
 

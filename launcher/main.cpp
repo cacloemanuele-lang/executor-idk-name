@@ -96,7 +96,7 @@ namespace ExtOff {
         0x82E2128, 0x8351408, 0x84F8808, 0x8896B98, 0x8E878F8
     };
     inline constexpr uintptr_t kFakeToReal[] = {
-        0x1F0, 0x1F8, 0x1D0, 0x1C0, 0x1B8, 0x190, 0x200  // 0x1F0 scored on c1f9
+        0x1F8, 0x1F0, 0x1D0, 0x1C0, 0x1B8, 0x190, 0x200
     };
 }
 
@@ -1104,6 +1104,26 @@ static uintptr_t ExtTryDataModel() {
                        (unsigned)rva, (unsigned)off, (unsigned long long)dm);
                 return dm;
             }
+        }
+        // Classic path: FakeDataModel + 0x1F8 -> DataModel (even if Name offsets unknown)
+        uintptr_t dm18 = ExtReadU64(fake + 0x1F8);
+        if (ExtLooksLikeHeapPtr(dm18) && dm18 != fake) {
+            // Prefer pointer far from the FakeDM allocation page
+            if ((dm18 & ~0xFFFFull) != (fake & ~0xFFFFull)) {
+                LogFmt(L"DataModel ACCEPT (FakeDM+0x1F8 classic) dm=0x%016llX",
+                       (unsigned long long)dm18);
+                LogFmt(L"  (Workspace name validate skipped — Instance Name offsets TBD)");
+                return dm18;
+            }
+        }
+        // also try 0x1C0 / 0x1B8 if far heap
+        for (uintptr_t off : { 0x1C0ull, 0x1B8ull, 0x1D0ull }) {
+            uintptr_t dm = ExtReadU64(fake + off);
+            if (!ExtLooksLikeHeapPtr(dm)) continue;
+            if ((dm & ~0xFFFFull) == (fake & ~0xFFFFull)) continue;
+            LogFmt(L"DataModel ACCEPT (FakeDM+0x%X far-heap) dm=0x%016llX",
+                   (unsigned)off, (unsigned long long)dm);
+            return dm;
         }
     }
 

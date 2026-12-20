@@ -1755,12 +1755,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::string script;
             script.reserve(w.size());
             for (wchar_t c : w) {
-                if (c == L'\r') continue;
+                if (c == L'
+') continue;
                 script.push_back(c < 128 ? (char)c : '?');
             }
-            UILog(L"[info] Execute...");
+            UILog(L"[info] Execute (external)...");
+            LogFmt(L"Script %u bytes", (unsigned)script.size());
+            if (g_datamodel)
+                LogFmt(L"DataModel 0x%016llX", (unsigned long long)g_datamodel);
+            else
+                UILog(L"[warn] DataModel unknown");
+
+            if (g_game && g_base) {
+                UILog(L"[info] External path active — no pipe");
+                UILog(L"[info] Next: compile+sign+ModuleScript write");
+                UILog(L"[err] External Execute not wired yet (bytecode pipeline)");
+                UIStatus(L"Execute TBD");
+                return 0;
+            }
+
             bool ok = PostScript(script);
-            UILog(ok ? L"[ok] Script sent" : L"[err] Execute failed (pipe?)");
+            UILog(ok ? L"[ok] Script sent (pipe)" : L"[err] Execute failed (no pipe)");
             UIStatus(ok ? L"Executed" : L"Execute failed");
             return 0;
         }

@@ -1109,6 +1109,101 @@ static uintptr_t ExtTryDataModel() {
     return 0;
 }
 
+
+// Instance layout candidates for version-c1f9 (tuned as we learn)
+namespace InstOff {
+    inline constexpr uintptr_t kName[] = { 0xB0, 0x48, 0x70, 0x18, 0x28 };
+    inline constexpr uintptr_t kChildren[] = { 0x70, 0x78, 0x80, 0x60, 0x68 };
+    inline constexpr uintptr_t kClassDesc[] = { 0x18, 0x20, 0x10 };
+    inline constexpr uintptr_t kClassName[] = { 0x8, 0x0 }; // from ClassDescriptor
+}
+
+static std::wstring ExtReadRobloxString(uintptr_t strObj) {
+    // Roblox often: SSO or heap. Try pointer at +0 as cstring, or struct {ptr,cap,size}
+    if (!ExtLooksLikeHeapPtr(strObj) && !(strObj > g_base && g_modSize && strObj < g_base + g_modSize)) {
+        // maybe inline - not handled
+    }
+    // Try read as pointer to char
+    char buf[128]{};
+    uintptr_t p = ExtReadU64(strObj);
+    if (ExtLooksLikeHeapPtr(p) || (g_base && p >= g_base && p < g_base + g_modSize)) {
+        ExtRead(p, buf, sizeof(buf) - 1);
+    } else {
+        ExtRead(strObj, buf, sizeof(buf) - 1);
+    }
+    std::wstring out;
+    for (int i = 0; i < 127 && buf[i]; i++) {
+        if ((unsigned char)buf[i] >= 32 && (unsigned char)buf[i] < 127)
+            out.push_back((wchar_t)buf[i]);
+        else break;
+    }
+    return out;
+}
+
+static std::wstring ExtInstanceName(uintptr_t inst) {
+    if (!ExtLooksLikeHeapPtr(inst)) return L"";
+    for (uintptr_t off : InstOff::kName) {
+        uintptr_t sp = ExtReadU64(inst + off);
+        std::wstring n = ExtReadRobloxString(sp);
+        if (n.size() >= 2 && n.size() < 64) return n;
+        n = ExtReadRobloxString(inst + off);
+        if (n.size() >= 2 && n.size() < 64) return n;
+    }
+    return L"";
+}
+
+static void ExtDumpChildren(uintptr_t inst, int maxN) {
+    if (!ExtLooksLikeHeapPtr(inst)) return;
+    for (uintptr_t coff : InstOff::kChildren) {
+        uintptr_t start = ExtReadU64(inst + coff);
+        uintptr_t end = ExtReadU64(inst + coff + 8);
+        if (!ExtLooksLikeHeapPtr(start) || end < start) continue;
+        size_t count = (size_t)((end - start) / 16); // often 16-byte entries
+        if (count == 0 || count > 512) {
+            count = (size_t)((end - start) / 8);
+            if (count == 0 || count > 512) continue;
+        }
+        LogFmt(L"Children @ +0x%X count~%u", (unsigned)coff, (unsigned)count);
+        int shown = 0;
+        for (size_t i = 0; i < count && shown < maxN; i++) {
+            uintptr_t child = ExtReadU64(start + i * ((end - start) / count));
+            if (!ExtLooksLikeHeapPtr(child)) child = ExtReadU64(start + i * 16);
+            if (!ExtLooksLikeHeapPtr(child)) continue;
+            std::wstring name = ExtInstanceName(child);
+            if (name.empty()) continue;
+            LogFmt(L"  [%u] %s  @0x%016llX", (unsigned)shown, name.c_str(), (unsigned long long)child);
+            shown++;
+        }
+        if (shown) return;
+    }
+    UILog(L"Children walk: no list matched");
+}
+
+// External execute entry — bytecode pipeline hooks here later
+static bool ExternalExecute(const std::string& source) {
+    if (!g_game || !g_datamodel) {
+        UILog(L"[err] No DataModel — Attach in a place first");
+        return false;
+    }
+    LogFmt(L"ExternalExecute src=%u bytes dm=0x%016llX",
+           (unsigned)source.size(), (unsigned long long)g_datamodel);
+
+    std::wstring rootName = ExtInstanceName(g_datamodel);
+    if (!rootName.empty())
+        LogFmt(L"DM name: %s", rootName.c_str());
+    else
+        UILog(L"DM name: (unresolved offsets)");
+
+    UILog(L"--- DataModel children (probe) ---");
+    ExtDumpChildren(g_datamodel, 12);
+
+    // TODO: Luau compile + sign + ModuleScript bytecode write + dispatch
+    // Requires LCompileBytecode / signer / ModuleScript offsets in this project.
+    UILog(L"[err] Bytecode pipeline not linked in this binary");
+    UILog(L"[info] Add compiler+signer sources next for real run");
+    return false;
+}
+
 static void AttachWorker() {
     UIStatus(L"Attaching...");
     UILog(L"--- Attach (external) ---");
@@ -1767,9 +1862,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             if (g_game && g_base) {
                 UILog(L"[info] External path active - no pipe");
-                UILog(L"[info] Next: compile+sign+ModuleScript write");
-                UILog(L"[err] External Execute not wired yet (bytecode pipeline)");
-                UIStatus(L"Execute TBD");
+                bool ok = ExternalExecute(script);
+                UIStatus(ok ? L"Executed" : L"Execute incomplete");
                 return 0;
             }
 

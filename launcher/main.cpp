@@ -83,7 +83,7 @@ static size_t    g_modSize = 0;
 static uintptr_t g_datamodel = 0;
 
 namespace ExtOff {
-    // version-c1f9d027352b4852 — from live .data scan (verify placeId in-game)
+    // version-c1f9d027352b4852 - from live .data scan (verify placeId in-game)
     constexpr uintptr_t FakeDataModel_c1f9 = 0x86A9980; // heap DM hit, version-c1f9d027352b4852
     constexpr uintptr_t RealDataModel = 0x1F8;
     constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
@@ -508,7 +508,7 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
         return false;
     }
 
-    // Skip the first candidate when possible — often main/render.
+    // Skip the first candidate when possible - often main/render.
     // Prefer a later worker-like thread.
     size_t pick = cands.size() > 1 ? 1 : 0;
     // Close unused handles
@@ -660,7 +660,7 @@ static bool HijackThreadToInitDll(HANDLE hp, DWORD pid, uintptr_t dllBase, DWORD
             SetThreadContext(hThread, &origCtx);
             LogBoth(L"Hijack: context restored");
         } else {
-            LogFmt(L"Hijack: RIP left stub (0x%016llX) — not restoring",
+            LogFmt(L"Hijack: RIP left stub (0x%016llX) - not restoring",
                    (unsigned long long)now.Rip);
         }
     }
@@ -776,7 +776,7 @@ static bool MapDllAsImage(DWORD pid, const std::wstring& path) {
         CloseHandle(hp);
         return false;
     }
-    LogFmt(L"InitDll RVA=0x%X — hijacking thread", initDllRva);
+    LogFmt(L"InitDll RVA=0x%X - hijacking thread", initDllRva);
 
     bool ok = HijackThreadToInitDll(hp, pid, base, initDllRva);
 
@@ -1048,7 +1048,7 @@ static uintptr_t ExtTryDataModel() {
         if (uintptr_t dm = tryFake(fake, L"VE")) return dm;
     }
 
-    // 3) .data scan — require score threshold
+    // 3) .data scan - require score threshold
     UILog(L"[scan] walking PE sections for FakeDataModel...");
     IMAGE_DOS_HEADER dos{};
     if (!ExtRead(g_base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
@@ -1195,7 +1195,7 @@ static void AttachWorker() {
     UIStatus(L"Attached (external)");
     UIPill(L"Attached", 1);
     if (g_btnExec) EnableWindow(g_btnExec, TRUE);
-    UILog(L"External attach ready — no DLL inject");
+    UILog(L"External attach ready - no DLL inject");
     PostMessageW(g_hwnd, WM_DONE, 1, 0);
 }
 
@@ -1594,7 +1594,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         g_lblThemeTitle = mkStatic(L"Color accents");
         SendMessageW(g_lblThemeTitle, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        g_lblThemeDesc = mkStatic(L"Three palettes from the Astrix preview. Accent only — layout stays locked.");
+        g_lblThemeDesc = mkStatic(L"Three palettes from the Astrix preview. Accent only - layout stays locked.");
         SendMessageW(g_lblThemeDesc, WM_SETFONT, (WPARAM)g_font, TRUE);
         g_btnThemeNight = mkBtn(L"Night", ID_THEME_NIGHT);
         g_btnThemeViolet = mkBtn(L"Violet", ID_THEME_VIOLET);
@@ -1609,7 +1609,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ShowWindow(g_lblThemeHint, SW_HIDE);
 
         g_editor = CreateWindowExW(0, L"EDIT",
-            L"-- Astrix / Workspace\r\n-- Demo file — Attach Roblox, then Execute\r\n\r\n"
+            L"-- Astrix / Workspace\r\n-- Demo file - Attach Roblox, then Execute\r\n\r\n"
             L"local project = {\r\n  name  = \"Astrix UI\",\r\n  theme = \"Night\",\r\n  mode  = \"preview\"\r\n}\r\n\r\n"
             L"print(\"Hello from Astrix\")\r\n",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
@@ -1755,8 +1755,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::string script;
             script.reserve(w.size());
             for (wchar_t c : w) {
-                if (c == L'
-') continue;
+                if (c == 0x0D) continue;
                 script.push_back(c < 128 ? (char)c : '?');
             }
             UILog(L"[info] Execute (external)...");
@@ -1767,7 +1766,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 UILog(L"[warn] DataModel unknown");
 
             if (g_game && g_base) {
-                UILog(L"[info] External path active — no pipe");
+                UILog(L"[info] External path active - no pipe");
                 UILog(L"[info] Next: compile+sign+ModuleScript write");
                 UILog(L"[err] External Execute not wired yet (bytecode pipeline)");
                 UIStatus(L"Execute TBD");

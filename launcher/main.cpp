@@ -79,12 +79,15 @@ static std::atomic<bool> g_attached{false};
 static HANDLE    g_game = nullptr;
 static DWORD     g_pid  = 0;
 static uintptr_t g_base = 0;
+static size_t    g_modSize = 0;
 
 namespace ExtOff {
-    // User build: version-c1f9d027352b4852 — no public dump; candidates from nearby builds
+    // version-c1f9d027352b4852 — from live .data scan (verify placeId in-game)
+    constexpr uintptr_t FakeDataModel_c1f9 = 0x6A2AEB8;
     constexpr uintptr_t RealDataModel = 0x1F8;
     constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
     inline constexpr uintptr_t kFakeDM[] = {
+        0x6A2AEB8, // c1f9d027352b4852 scan hit
         0x8CA9CC8, 0x8D22868, 0x8E16368, 0x8F64F10, 0x7DCCD88,
         0x7A8F908, 0x81C2C38, 0x9C22AF8
     };
@@ -922,7 +925,7 @@ static bool PostScript(const std::string& script) {
 
 static void ExtClose() {
     if (g_game) { CloseHandle(g_game); g_game = nullptr; }
-    g_pid = 0; g_base = 0; g_attached = false;
+    g_pid = 0; g_base = 0; g_modSize = 0; g_attached = false;
 }
 
 static uintptr_t ExtModuleBase(DWORD pid, const wchar_t* modName) {
@@ -956,7 +959,10 @@ static T ExtReadT(uintptr_t addr) {
 }
 
 static bool ExtLooksLikeHeapPtr(uintptr_t p) {
-    return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
+    if (p < 0x10000ULL || p > 0x00007FFFFFFFFFFFULL) return false;
+    // Reject pointers that land inside the Roblox module image
+    if (g_base && g_modSize && p >= g_base && p < g_base + g_modSize) return false;
+    return true;
 }
 
 static uintptr_t ExtReadU64(uintptr_t addr) {
@@ -1120,6 +1126,23 @@ static void AttachWorker() {
     g_game = hp;
     g_pid = pid;
     g_base = base;
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        g_modSize = 0;
+        if (snap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me{ sizeof(me) };
+            if (Module32FirstW(snap, &me)) {
+                do {
+                    if (_wcsicmp(me.szModule, L"RobloxPlayerBeta.exe") == 0) {
+                        g_modSize = (size_t)me.modBaseSize;
+                        break;
+                    }
+                } while (Module32NextW(snap, &me));
+            }
+            CloseHandle(snap);
+        }
+        LogFmt(L"Module size 0x%X", (unsigned)g_modSize);
+    }
 
     uintptr_t dm = ExtTryDataModel();
     if (dm) {

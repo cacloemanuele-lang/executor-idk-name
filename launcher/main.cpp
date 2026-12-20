@@ -88,7 +88,7 @@ namespace ExtOff {
     constexpr uintptr_t RealDataModel = 0x1F8;
     constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
     inline constexpr uintptr_t kFakeDM[] = {
-        0x86A9980, // c1f9d027352b4852 .data scan (heap dm)
+        0x86A9980, // version-c1f9d027352b4852 confirmed FakeDM (score~109)
         0x8CA9CC8, 0x8D22868, 0x8E16368, 0x8F64F10, 0x7DCCD88,
         0x7A8F908, 0x81C2C38, 0x9C22AF8
     };
@@ -96,7 +96,7 @@ namespace ExtOff {
         0x82E2128, 0x8351408, 0x84F8808, 0x8896B98, 0x8E878F8
     };
     inline constexpr uintptr_t kFakeToReal[] = {
-        0x1F8, 0x1D0, 0x1C0, 0x1B8, 0x1F0, 0x190, 0x200
+        0x1F0, 0x1F8, 0x1D0, 0x1C0, 0x1B8, 0x190, 0x200  // 0x1F0 scored on c1f9
     };
 }
 

@@ -959,11 +959,6 @@ static bool ExtLooksLikeHeapPtr(uintptr_t p) {
     return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
 }
 
-// Try common FakeDataModel chains; log which RVA pair worked.
-static bool ExtLooksLikeHeapPtr(uintptr_t p) {
-    return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
-}
-
 static uintptr_t ExtReadU64(uintptr_t addr) {
     uintptr_t v = 0;
     ExtRead(addr, &v, sizeof(v));

@@ -97,6 +97,14 @@ namespace ExtOff {
     constexpr uintptr_t Parent               = 0x60;
     constexpr uintptr_t ClassDescriptor      = 0x18;
     constexpr uintptr_t ClassName            = 0x8;   // from ClassDescriptor
+    // ModuleScript / ByteCode (from your Offsets.h — verify on live if writes fail)
+    constexpr uintptr_t ModuleScriptByteCode = 0x120;
+    constexpr uintptr_t ByteCodePointer      = 0x18;
+    constexpr uintptr_t ByteCodeSize         = 0x28;
+    constexpr uintptr_t VmState              = 0x138;
+    constexpr uintptr_t VmFlags              = 0x12C;
+    constexpr uintptr_t IsRobloxScript       = 0x130;
+    constexpr uintptr_t Identity             = 0x8;
 }
 
 static int g_view = 3;
@@ -951,6 +959,13 @@ static bool ExtRead(uintptr_t addr, void* buf, size_t n) {
     return ReadProcessMemory(g_game, (LPCVOID)addr, buf, n, &got) && got == n;
 }
 
+static bool ExtWrite(uintptr_t addr, const void* buf, size_t n) {
+    if (!g_game || !addr || !buf || !n) return false;
+    SIZE_T put = 0;
+    return WriteProcessMemory(g_game, (LPVOID)addr, buf, n, &put) && put == n;
+}
+
+
 template<typename T>
 static T ExtReadT(uintptr_t addr) {
     T v{};
@@ -1195,9 +1210,173 @@ static void ExtDumpChildren(uintptr_t inst, int maxN) {
 
 
 // External execute entry - bytecode pipeline hooks here later
+static std::wstring ExtClassName(uintptr_t inst) {
+    if (!ExtLooksLikeHeapPtr(inst)) return L"";
+    uintptr_t cd = ExtReadU64(inst + ExtOff::ClassDescriptor);
+    if (!ExtLooksLikeHeapPtr(cd)) return L"";
+    uintptr_t cn = ExtReadU64(cd + ExtOff::ClassName);
+    return ExtReadRobloxString(cn);
+}
+
+static uintptr_t ExtFindChild(uintptr_t parent, const wchar_t* name) {
+    if (!ExtLooksLikeHeapPtr(parent) || !name) return 0;
+    uintptr_t container = ExtReadU64(parent + ExtOff::ChildrenStart);
+    if (!ExtLooksLikeHeapPtr(container)) return 0;
+    uintptr_t begin = ExtReadU64(container);
+    uintptr_t end = ExtReadU64(container + 0x8);
+    if (!ExtLooksLikeHeapPtr(begin) || end <= begin) return 0;
+    size_t bytes = (size_t)(end - begin);
+    if (bytes > 0x20000) return 0;
+    for (size_t stride : { (size_t)16, (size_t)8 }) {
+        size_t count = bytes / stride;
+        if (count == 0 || count > 512) continue;
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t child = ExtReadU64(begin + i * stride);
+            if (!ExtLooksLikeHeapPtr(child)) continue;
+            if (ExtInstanceName(child) == name) return child;
+        }
+    }
+    return 0;
+}
+
+static uintptr_t ExtFindChildClass(uintptr_t parent, const wchar_t* className, int depth) {
+    if (!ExtLooksLikeHeapPtr(parent) || depth < 0) return 0;
+    if (ExtClassName(parent) == className) return parent;
+    uintptr_t container = ExtReadU64(parent + ExtOff::ChildrenStart);
+    if (!ExtLooksLikeHeapPtr(container)) return 0;
+    uintptr_t begin = ExtReadU64(container);
+    uintptr_t end = ExtReadU64(container + 0x8);
+    if (!ExtLooksLikeHeapPtr(begin) || end <= begin) return 0;
+    size_t bytes = (size_t)(end - begin);
+    if (bytes > 0x20000) return 0;
+    size_t stride = 16;
+    size_t count = bytes / stride;
+    if (count == 0 || count > 512) {
+        stride = 8;
+        count = bytes / stride;
+    }
+    if (count == 0 || count > 512) return 0;
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t child = ExtReadU64(begin + i * stride);
+        if (!ExtLooksLikeHeapPtr(child)) continue;
+        if (ExtClassName(child) == className) return child;
+        if (depth > 0) {
+            uintptr_t hit = ExtFindChildClass(child, className, depth - 1);
+            if (hit) return hit;
+        }
+    }
+    return 0;
+}
+
+// Resolve a CoreGui ModuleScript donor used by many externals
+static uintptr_t ExtFindDonorModuleScript() {
+    uintptr_t dm = g_datamodel;
+    if (!dm) return 0;
+    // CoreGui.RobloxGui.Modules.PlayerList.PlayerListManager
+    uintptr_t coreGui = ExtFindChild(dm, L"CoreGui");
+    if (!coreGui) {
+        // service may not be named child of DM the same way — scan class
+        coreGui = ExtFindChildClass(dm, L"CoreGui", 1);
+    }
+    if (coreGui) {
+        uintptr_t rg = ExtFindChild(coreGui, L"RobloxGui");
+        if (rg) {
+            uintptr_t mods = ExtFindChild(rg, L"Modules");
+            if (mods) {
+                uintptr_t pl = ExtFindChild(mods, L"PlayerList");
+                if (pl) {
+                    uintptr_t mgr = ExtFindChild(pl, L"PlayerListManager");
+                    if (mgr) {
+                        LogFmt(L"Donor PlayerListManager @0x%016llX class=%s",
+                               (unsigned long long)mgr, ExtClassName(mgr).c_str());
+                        return mgr;
+                    }
+                }
+                uintptr_t common = ExtFindChild(mods, L"Common");
+                if (common) {
+                    uintptr_t ev = ExtFindChild(common, L"EventConnection");
+                    if (ev) {
+                        LogFmt(L"Donor EventConnection @0x%016llX class=%s",
+                               (unsigned long long)ev, ExtClassName(ev).c_str());
+                        return ev;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: first ModuleScript under DM (depth limited)
+    uintptr_t ms = ExtFindChildClass(dm, L"ModuleScript", 4);
+    if (ms)
+        LogFmt(L"Donor ModuleScript scan @0x%016llX name=%s",
+               (unsigned long long)ms, ExtInstanceName(ms).c_str());
+    return ms;
+}
+
+static bool ExtSetModuleBytecode(uintptr_t script, const void* data, size_t size) {
+    if (!ExtLooksLikeHeapPtr(script) || !data || !size) return false;
+
+    uintptr_t embedded = ExtReadU64(script + ExtOff::ModuleScriptByteCode);
+    LogFmt(L"ModuleScriptByteCode field @ +0x%X = 0x%016llX",
+           (unsigned)ExtOff::ModuleScriptByteCode, (unsigned long long)embedded);
+    if (!ExtLooksLikeHeapPtr(embedded)) {
+        UILog(L"[err] Embedded bytecode object null — offset ModuleScriptByteCode may be wrong");
+        return false;
+    }
+
+    uintptr_t oldPtr = ExtReadU64(embedded + ExtOff::ByteCodePointer);
+    uint64_t oldSize = 0;
+    ExtRead(embedded + ExtOff::ByteCodeSize, &oldSize, sizeof(oldSize));
+    LogFmt(L"Old bytecode ptr=0x%016llX size=%llu",
+           (unsigned long long)oldPtr, (unsigned long long)oldSize);
+
+    LPVOID remote = VirtualAllocEx(g_game, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) {
+        LogFmt(L"[err] VirtualAllocEx failed err=%u", GetLastError());
+        return false;
+    }
+    if (!ExtWrite((uintptr_t)remote, data, size)) {
+        UILog(L"[err] WriteProcessMemory bytecode failed");
+        VirtualFreeEx(g_game, remote, 0, MEM_RELEASE);
+        return false;
+    }
+
+    // Clear VM state so script can reload
+    uint32_t vmNotRunning = 0;
+    ExtWrite(script + ExtOff::VmState, &vmNotRunning, sizeof(vmNotRunning));
+    uint64_t maxFlags = 0x100000000ull;
+    ExtWrite(script + ExtOff::VmFlags, &maxFlags, sizeof(maxFlags));
+    uint8_t isRbx = 1;
+    ExtWrite(script + ExtOff::IsRobloxScript, &isRbx, 1);
+
+    uintptr_t newPtr = (uintptr_t)remote;
+    uint64_t newSize = (uint64_t)size;
+    if (!ExtWrite(embedded + ExtOff::ByteCodePointer, &newPtr, sizeof(newPtr)) ||
+        !ExtWrite(embedded + ExtOff::ByteCodeSize, &newSize, sizeof(newSize))) {
+        UILog(L"[err] Failed to patch bytecode pointer/size");
+        VirtualFreeEx(g_game, remote, 0, MEM_RELEASE);
+        return false;
+    }
+
+    LogFmt(L"Bytecode installed ptr=0x%016llX size=%u", (unsigned long long)newPtr, (unsigned)size);
+    return true;
+}
+
+/*
+ * Compile path: full Luau + opcode*227 + sign + zstd needs Luau/zstd/xxhash/signer
+ * linked into this binary. Until then we cannot produce a VM-accepted blob.
+ * This function is the hook point for luau_compilebytecode from your LCompileBytecode.h.
+ */
+static bool ExtCompileBytecode(const std::string& source, std::string& outBlob) {
+    (void)source;
+    outBlob.clear();
+    UILog(L"[err] Compile not linked: need Luau + signer + zstd in this target");
+    UILog(L"[info] Drop LCompileBytecode + signer into the project and wire ExtCompileBytecode");
+    return false;
+}
+
 static bool ExternalExecute(const std::string& source) {
     if (!g_game || !g_datamodel) {
-        UILog(L"[err] No DataModel - Attach in a place first");
+        UILog(L"[err] No DataModel — Attach in a place first");
         return false;
     }
     LogFmt(L"ExternalExecute src=%u bytes dm=0x%016llX",
@@ -1206,18 +1385,43 @@ static bool ExternalExecute(const std::string& source) {
     std::wstring rootName = ExtInstanceName(g_datamodel);
     if (!rootName.empty())
         LogFmt(L"DM name: %s", rootName.c_str());
-    else
-        UILog(L"DM name: (unresolved offsets)");
+    if (rootName == L"LuaApp") {
+        UILog(L"[err] Menu DataModel — join a place first");
+        return false;
+    }
 
     UILog(L"--- DataModel children (probe) ---");
     ExtDumpChildren(g_datamodel, 12);
 
-    // TODO: Luau compile + sign + ModuleScript bytecode write + dispatch
-    // Requires LCompileBytecode / signer / ModuleScript offsets in this project.
-    UILog(L"[err] Bytecode pipeline not linked in this binary");
-    UILog(L"[info] Add compiler+signer sources next for real run");
-    return false;
+    UILog(L"--- Resolve donor ModuleScript ---");
+    uintptr_t donor = ExtFindDonorModuleScript();
+    if (!donor) {
+        UILog(L"[err] No ModuleScript donor found");
+        return false;
+    }
+
+    std::string blob;
+    if (!ExtCompileBytecode(source, blob)) {
+        // Still probe donor structure so offsets can be verified
+        uintptr_t embedded = ExtReadU64(donor + ExtOff::ModuleScriptByteCode);
+        LogFmt(L"Donor embedded=0x%016llX", (unsigned long long)embedded);
+        if (ExtLooksLikeHeapPtr(embedded)) {
+            uintptr_t bp = ExtReadU64(embedded + ExtOff::ByteCodePointer);
+            uint64_t bs = 0;
+            ExtRead(embedded + ExtOff::ByteCodeSize, &bs, sizeof(bs));
+            LogFmt(L"Donor bytecode ptr=0x%016llX size=%llu",
+                   (unsigned long long)bp, (unsigned long long)bs);
+        }
+        return false;
+    }
+
+    if (!ExtSetModuleBytecode(donor, blob.data(), blob.size()))
+        return false;
+
+    UILog(L"[ok] Bytecode written — trigger/reload path still needs dispatch");
+    return true;
 }
+
 
 static void AttachWorker() {
     UIStatus(L"Attaching...");

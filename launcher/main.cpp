@@ -1084,7 +1084,7 @@ static uintptr_t ExtTryDataModel() {
     LogFmt(L"[scan] FakeDM @ base+0x%X = 0x%016llX",
            (unsigned)ExtOff::FakeDataModelPointer, (unsigned long long)fake);
     if (!ExtLooksLikeHeapPtr(fake)) {
-        UILog(L"[scan] FakeDM null - join a place and wait for load");
+        UILog(L"[scan] FakeDM null — join a place and wait for load");
         return 0;
     }
 
@@ -1101,8 +1101,14 @@ static uintptr_t ExtTryDataModel() {
     LogFmt(L"[scan] PlaceId=%llu GameId=%llu",
            (unsigned long long)place, (unsigned long long)gameId);
 
-    if (place == 0 && gameId == 0)
-        UILog(L"[warn] PlaceId/GameId zero - may be menu DataModel, join a place");
+    std::wstring name = ExtInstanceName(dm);
+    if (!name.empty())
+        LogFmt(L"[scan] DM name: %s", name.c_str());
+
+    // LuaApp = home/menu DataModel. Game session is usually "Ugc" with non-zero PlaceId.
+    if (name == L"LuaApp" || (place == 0 && gameId == 0)) {
+        UILog(L"[warn] Menu DataModel (LuaApp) — fully join a place, then Attach again");
+    }
 
     LogFmt(L"DataModel OK dm=0x%016llX", (unsigned long long)dm);
     return dm;
@@ -1145,7 +1151,7 @@ static void ExtDumpChildren(uintptr_t inst, int maxN) {
     auto tryVector = [&](uintptr_t begin, uintptr_t end, const wchar_t* tag) -> bool {
         if (!ExtLooksLikeHeapPtr(begin) || end <= begin) return false;
         size_t bytes = (size_t)(end - begin);
-        if (bytes > 0x10000) return false;
+        if (bytes > 0x20000) return false;
         for (size_t stride : { (size_t)16, (size_t)8 }) {
             size_t count = bytes / stride;
             if (count == 0 || count > 512) continue;
@@ -1166,35 +1172,23 @@ static void ExtDumpChildren(uintptr_t inst, int maxN) {
         return false;
     };
 
-    // Layout A: begin at +0x70, end at +0x78
-    uintptr_t b70 = ExtReadU64(inst + 0x70);
-    uintptr_t e78 = ExtReadU64(inst + 0x78);
-    LogFmt(L"vec A +0x70/+0x78 begin=0x%016llX end=0x%016llX",
-           (unsigned long long)b70, (unsigned long long)e78);
-    if (tryVector(b70, e78, L"A")) return;
-
-    // Layout B: container at +0x70 -> {begin, end}
-    if (ExtLooksLikeHeapPtr(b70)) {
-        uintptr_t b = ExtReadU64(b70);
-        uintptr_t e = ExtReadU64(b70 + 0x8);
-        LogFmt(L"vec B container begin=0x%016llX end=0x%016llX",
-               (unsigned long long)b, (unsigned long long)e);
+    // Layout B (confirmed on c1f9): container at +0x70 -> {begin, end}
+    uintptr_t container = ExtReadU64(inst + ExtOff::ChildrenStart);
+    if (ExtLooksLikeHeapPtr(container)) {
+        uintptr_t b = ExtReadU64(container);
+        uintptr_t e = ExtReadU64(container + 0x8);
+        LogFmt(L"vec B container=0x%016llX begin=0x%016llX end=0x%016llX",
+               (unsigned long long)container, (unsigned long long)b, (unsigned long long)e);
         if (tryVector(b, e, L"B")) return;
     }
 
-    // Layout C: begin +0x78 end +0x80
+    // Fallbacks
+    uintptr_t b70 = ExtReadU64(inst + 0x70);
+    uintptr_t e78 = ExtReadU64(inst + 0x78);
+    if (tryVector(b70, e78, L"A")) return;
     uintptr_t b78 = ExtReadU64(inst + 0x78);
     uintptr_t e80 = ExtReadU64(inst + 0x80);
-    LogFmt(L"vec C +0x78/+0x80 begin=0x%016llX end=0x%016llX",
-           (unsigned long long)b78, (unsigned long long)e80);
     if (tryVector(b78, e80, L"C")) return;
-
-    // Layout D: begin +0x68 end +0x70 (near NameContainer)
-    uintptr_t b68 = ExtReadU64(inst + 0x68);
-    uintptr_t e70 = ExtReadU64(inst + 0x70);
-    LogFmt(L"vec D +0x68/+0x70 begin=0x%016llX end=0x%016llX",
-           (unsigned long long)b68, (unsigned long long)e70);
-    if (tryVector(b68, e70, L"D")) return;
 
     UILog(L"Children walk: no valid vector layout");
 }

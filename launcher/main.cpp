@@ -1982,3 +1982,25 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"AstrixWorkspace";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassExW(&wc);
+
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int w = 1100, h = 700;
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix",
+        WS_OVERLAPPEDWINDOW,
+        (sw - w) / 2, (sh - h) / 2, w, h,
+        nullptr, nullptr, hi, nullptr);
+    if (!g_hwnd) return 1;
+
+    ShowWindow(g_hwnd, show);
+    Layout(g_hwnd);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}

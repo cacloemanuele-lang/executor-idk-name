@@ -83,21 +83,20 @@ static size_t    g_modSize = 0;
 static uintptr_t g_datamodel = 0;
 
 namespace ExtOff {
-    // version-c1f9d027352b4852 - from live .data scan (verify placeId in-game)
-    constexpr uintptr_t FakeDataModel_c1f9 = 0x86A9980; // heap DM hit, version-c1f9d027352b4852
-    constexpr uintptr_t RealDataModel = 0x1F8;
-    constexpr uintptr_t VE_ToFakeDM   = 0xAF0;
-    inline constexpr uintptr_t kFakeDM[] = {
-        0x86A9980, // version-c1f9d027352b4852 confirmed FakeDM (score~109)
-        0x8CA9CC8, 0x8D22868, 0x8E16368, 0x8F64F10, 0x7DCCD88,
-        0x7A8F908, 0x81C2C38, 0x9C22AF8
-    };
-    inline constexpr uintptr_t kVisualEngine[] = {
-        0x82E2128, 0x8351408, 0x84F8808, 0x8896B98, 0x8E878F8
-    };
-    inline constexpr uintptr_t kFakeToReal[] = {
-        0x1F8, 0x1F0, 0x1D0, 0x1C0, 0x1B8, 0x190, 0x200
-    };
+    // version-c1f9d027352b4852 — rbxoffsets.com 2026-12-19
+    constexpr uintptr_t FakeDataModelPointer = 0x940D350;
+    constexpr uintptr_t RealDataModel        = 0x1F8;
+    constexpr uintptr_t PlaceId              = 0x1A8;
+    constexpr uintptr_t GameId               = 0x1A0;
+    constexpr uintptr_t CreatorId            = 0x198;
+    // Instance
+    constexpr uintptr_t NameContainer        = 0x68;
+    constexpr uintptr_t Name                 = 0x0;   // within name container / string
+    constexpr uintptr_t ChildrenStart        = 0x70;
+    constexpr uintptr_t ChildrenEnd          = 0x8;   // end ptr at ChildrenStart+8 typically
+    constexpr uintptr_t Parent               = 0x60;
+    constexpr uintptr_t ClassDescriptor      = 0x18;
+    constexpr uintptr_t ClassName            = 0x8;   // from ClassDescriptor
 }
 
 static int g_view = 3;
@@ -960,8 +959,8 @@ static T ExtReadT(uintptr_t addr) {
 }
 
 static bool ExtLooksLikeHeapPtr(uintptr_t p) {
-    if (p < 0x10000ULL || p > 0x00007FFFFFFFFFFFULL) return false;
-    // Reject pointers that land inside the Roblox module image
+    // Typical Win64 user heap for game processes: 0x000001........ .. 0x00004F........
+    if (p < 0x0000010000000000ULL || p > 0x00004FFFFFFFFFFFULL) return false;
     if (g_base && g_modSize && p >= g_base && p < g_base + g_modSize) return false;
     return true;
 }
@@ -972,16 +971,22 @@ static uintptr_t ExtReadU64(uintptr_t addr) {
     return v;
 }
 
-static std::wstring ExtInstanceName(uintptr_t inst);
-static std::wstring ExtReadRobloxString(uintptr_t p);
-
-static bool ExtLooksLikeAsciiQword(uint64_t v) {
-    int printable = 0;
-    for (int k = 0; k < 8; k++) {
-        unsigned char c = (unsigned char)(v >> (k * 8));
-        if (c >= 0x20 && c < 0x7F) printable++;
+static std::wstring ExtInstanceName(uintptr_t inst) {
+    if (!ExtLooksLikeHeapPtr(inst)) return L"";
+    // NameContainer at +0x68 -> string object; Name offset 0 within container layouts vary
+    uintptr_t nc = ExtReadU64(inst + ExtOff::NameContainer);
+    std::wstring n = ExtReadRobloxString(nc);
+    if (n.size() >= 1 && n.size() < 64) return n;
+    n = ExtReadRobloxString(inst + ExtOff::NameContainer);
+    if (n.size() >= 1 && n.size() < 64) return n;
+    // ClassName via ClassDescriptor
+    uintptr_t cd = ExtReadU64(inst + ExtOff::ClassDescriptor);
+    if (ExtLooksLikeHeapPtr(cd)) {
+        uintptr_t cn = ExtReadU64(cd + ExtOff::ClassName);
+        n = ExtReadRobloxString(cn);
+        if (n.size() >= 1 && n.size() < 64) return n;
     }
-    return printable >= 5;
+    return L"";
 }
 
 // Find ASCII string in module, return RVA or 0
@@ -1036,176 +1041,37 @@ static uintptr_t ExtFindPtrInData(uintptr_t target) {
     return 0;
 }
 
-static uintptr_t ExtTryDataModelFromJobs() {
-    UILog(L"[scan] job-name DataModel (WaitingHybridScriptsJob)...");
-    uintptr_t strRva = ExtFindModuleString("WaitingHybridScriptsJob");
-    if (!strRva) {
-        UILog(L"[scan] WaitingHybridScriptsJob string not in module");
-        return 0;
-    }
-    uintptr_t strAddr = g_base + strRva;
-    LogFmt(L"[scan] job string @ 0x%016llX (rva 0x%X)", (unsigned long long)strAddr, (unsigned)strRva);
 
-    // Scan process heap regions for pointers to strAddr (job objects)
-    // Limited: scan module .data for ptr to string first (static job name refs)
-    uintptr_t refRva = ExtFindPtrInData(strAddr);
-    if (refRva)
-        LogFmt(L"[scan] static ptr to job name @ rva 0x%X", (unsigned)refRva);
-
-    // Walk possible job object: many builds store name ptr at job+0x18
-    // We need heap scan for QWORD == strAddr — use VirtualQueryEx style via Toolhelp is hard;
-    // instead scan a few GB of process with ReadProcessMemory in committed regions is heavy.
-    // Practical approach: read FakeDataModel candidates and require child string "Workspace"
-
-    // Secondary: try known FakeDM and validate by finding "Workspace" in child names via brute
-    return 0; // filled by caller path below
-}
 
 static uintptr_t ExtTryDataModel() {
     if (!g_base || !g_game) return 0;
 
-    // --- Primary for version-c1f9: FakeDM @ 0x86A9980, field 0x1F0 / 0x1F8 ---
-    // Validate: object should lead to a child/service named Workspace via struct scan
-    auto validateDm = [&](uintptr_t dm) -> bool {
-        if (!ExtLooksLikeHeapPtr(dm)) return false;
-        // Brute: any ptr in first 0x300 bytes of dm that points to heap object whose name reads Workspace/Game/Players
-        for (uintptr_t off = 0; off <= 0x300; off += 8) {
-            uintptr_t p = ExtReadU64(dm + off);
-            if (!ExtLooksLikeHeapPtr(p)) continue;
-            std::wstring n = ExtInstanceName(p);
-            if (n == L"Workspace" || n == L"Players" || n == L"Lighting" || n == L"ReplicatedStorage") {
-                LogFmt(L"  validate: dm+0x%X -> %s", (unsigned)off, n.c_str());
-                return true;
-            }
-            // one more level
-            for (uintptr_t off2 = 0; off2 <= 0xC0; off2 += 8) {
-                uintptr_t p2 = ExtReadU64(p + off2);
-                if (!ExtLooksLikeHeapPtr(p2)) continue;
-                n = ExtInstanceName(p2);
-                if (n == L"Workspace" || n == L"Players") {
-                    LogFmt(L"  validate: dm+0x%X>+0x%X -> %s", (unsigned)off, (unsigned)off2, n.c_str());
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    for (uintptr_t rva : ExtOff::kFakeDM) {
-        uintptr_t fake = ExtReadU64(g_base + rva);
-        LogFmt(L"[scan] FakeDM base+0x%X = 0x%016llX", (unsigned)rva, (unsigned long long)fake);
-        if (!ExtLooksLikeHeapPtr(fake)) continue;
-        for (uintptr_t off : ExtOff::kFakeToReal) {
-            uintptr_t dm = ExtReadU64(fake + off);
-            if (!ExtLooksLikeHeapPtr(dm)) continue;
-            LogFmt(L"[scan] try dm fake+0x%X = 0x%016llX", (unsigned)off, (unsigned long long)dm);
-            if (validateDm(dm)) {
-                LogFmt(L"DataModel VALIDATED rva=0x%X fake+0x%X dm=0x%016llX",
-                       (unsigned)rva, (unsigned)off, (unsigned long long)dm);
-                return dm;
-            }
-        }
-        // Classic path: FakeDataModel + 0x1F8 -> DataModel (even if Name offsets unknown)
-        uintptr_t dm18 = ExtReadU64(fake + 0x1F8);
-        if (ExtLooksLikeHeapPtr(dm18) && dm18 != fake) {
-            // Prefer pointer far from the FakeDM allocation page
-            if ((dm18 & ~0xFFFFull) != (fake & ~0xFFFFull)) {
-                LogFmt(L"DataModel ACCEPT (FakeDM+0x1F8 classic) dm=0x%016llX",
-                       (unsigned long long)dm18);
-                LogFmt(L"  (Workspace name validate skipped — Instance Name offsets TBD)");
-                return dm18;
-            }
-        }
-        // also try 0x1C0 / 0x1B8 if far heap
-        for (uintptr_t off : { 0x1C0ull, 0x1B8ull, 0x1D0ull }) {
-            uintptr_t dm = ExtReadU64(fake + off);
-            if (!ExtLooksLikeHeapPtr(dm)) continue;
-            if ((dm & ~0xFFFFull) == (fake & ~0xFFFFull)) continue;
-            LogFmt(L"DataModel ACCEPT (FakeDM+0x%X far-heap) dm=0x%016llX",
-                   (unsigned)off, (unsigned long long)dm);
-            return dm;
-        }
-    }
-
-    uintptr_t strRva = ExtFindModuleString("WaitingHybridScriptsJob");
-    if (!strRva) {
-        UILog(L"[scan] WaitingHybridScriptsJob not found");
-        UILog(L"[scan] no Workspace-validated DataModel");
+    uintptr_t fake = ExtReadU64(g_base + ExtOff::FakeDataModelPointer);
+    LogFmt(L"[scan] FakeDM @ base+0x%X = 0x%016llX",
+           (unsigned)ExtOff::FakeDataModelPointer, (unsigned long long)fake);
+    if (!ExtLooksLikeHeapPtr(fake)) {
+        UILog(L"[scan] FakeDM null — join a place and wait for load");
         return 0;
     }
-    LogFmt(L"[scan] WaitingHybridScriptsJob rva=0x%X", (unsigned)strRva);
-    uintptr_t strAddr = g_base + strRva;
 
-    // Scan remote committed memory for QWORDs equal to strAddr (job name pointers)
-    UILog(L"[scan] heap scan for job name pointers (may take a bit)...");
-    uintptr_t addr = 0;
-    MEMORY_BASIC_INFORMATION mbi{};
-    int hits = 0;
-    uintptr_t foundDm = 0;
-    const uintptr_t nameOffs[] = { 0x18, 0x20, 0x10, 0x28, 0x30, 0x38, 0x40, 0x48, 0x0, 0x8 };
-    const uintptr_t dmOffs[] = { 0x1B8, 0x1C0, 0x1A8, 0x198, 0x190, 0x1D0, 0x1E0, 0x1F0, 0x200, 0x208, 0xB0, 0xB8, 0xC0, 0x140, 0x150, 0x160, 0x168, 0x170, 0x178, 0x180 };
-
-    while (VirtualQueryEx(g_game, (LPCVOID)addr, &mbi, sizeof(mbi))) {
-        uintptr_t base = (uintptr_t)mbi.BaseAddress;
-        size_t size = mbi.RegionSize;
-        addr = base + size;
-        if (addr < base) break; // overflow
-
-        if (mbi.State != MEM_COMMIT) continue;
-        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) continue;
-        // skip image (module) — we want heap
-        if (mbi.Type == MEM_IMAGE) continue;
-        if (size > 0x400000) size = 0x400000; // cap region
-
-        std::vector<uint8_t> buf(size);
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(g_game, (LPCVOID)base, buf.data(), size, &got) || got < 8)
-            continue;
-
-        for (size_t off = 0; off + 8 <= got; off += 8) {
-            uintptr_t v = *reinterpret_cast<uintptr_t*>(buf.data() + off);
-            if (v != strAddr) continue;
-
-            // Possible job object: name field at job+nameOff => this address is job+nameOff
-            uintptr_t fieldAddr = base + off;
-            hits++;
-            if (hits <= 5)
-                LogFmt(L"[scan] job name ptr hit @ 0x%016llX", (unsigned long long)fieldAddr);
-
-            for (uintptr_t noff : nameOffs) {
-                uintptr_t job = fieldAddr - noff;
-                if (job > fieldAddr) continue; // underflow
-                for (uintptr_t doff : dmOffs) {
-                    uintptr_t dm = ExtReadU64(job + doff);
-                    if (!ExtLooksLikeHeapPtr(dm)) continue;
-                    if (validateDm(dm)) {
-                        LogFmt(L"DataModel via job job+0x%X name+0x%X dm=0x%016llX",
-                               (unsigned)doff, (unsigned)noff, (unsigned long long)dm);
-                        return dm;
-                    }
-                    // also try one deref
-                    uintptr_t dm2 = ExtReadU64(dm + 0x1F0);
-                    if (ExtLooksLikeHeapPtr(dm2) && validateDm(dm2)) {
-                        LogFmt(L"DataModel via job deref dm=0x%016llX", (unsigned long long)dm2);
-                        return dm2;
-                    }
-                    dm2 = ExtReadU64(dm + 0x1F8);
-                    if (ExtLooksLikeHeapPtr(dm2) && validateDm(dm2)) {
-                        LogFmt(L"DataModel via job deref+0x1F8 dm=0x%016llX", (unsigned long long)dm2);
-                        return dm2;
-                    }
-                }
-            }
-            if (hits > 200) {
-                UILog(L"[scan] too many job name hits, stopping");
-                goto done_scan;
-            }
-        }
+    uintptr_t dm = ExtReadU64(fake + ExtOff::RealDataModel);
+    LogFmt(L"[scan] RealDM FakeDM+0x%X = 0x%016llX",
+           (unsigned)ExtOff::RealDataModel, (unsigned long long)dm);
+    if (!ExtLooksLikeHeapPtr(dm)) {
+        UILog(L"[scan] Real DataModel invalid");
+        return 0;
     }
-done_scan:
-    LogFmt(L"[scan] job name hits=%d", hits);
-    UILog(L"[scan] no Workspace-validated DataModel");
-    return 0;
+
+    uint64_t place = ExtReadU64(dm + ExtOff::PlaceId);
+    uint64_t gameId = ExtReadU64(dm + ExtOff::GameId);
+    LogFmt(L"[scan] PlaceId=%llu GameId=%llu",
+           (unsigned long long)place, (unsigned long long)gameId);
+
+    if (place == 0 && gameId == 0)
+        UILog(L"[warn] PlaceId/GameId zero — may be menu DataModel, join a place");
+
+    LogFmt(L"DataModel OK dm=0x%016llX", (unsigned long long)dm);
+    return dm;
 }
 
 
@@ -1257,19 +1123,7 @@ static std::wstring ExtReadRobloxString(uintptr_t p) {
     return L"";
 }
 
-static std::wstring ExtInstanceName(uintptr_t inst) {
-    if (!ExtLooksLikeHeapPtr(inst)) return L"";
-    const uintptr_t nameOffs[] = {
-        InstOff::Name, InstOff::NameAlt, InstOff::NameAlt2,
-        0x8, 0x18, 0x20, 0x30, 0x38, 0x40, 0x50, 0x58, 0x60, 0x70, 0x88, 0x90, 0xA0, 0xA8, 0xB8, 0xC0
-    };
-    for (uintptr_t off : nameOffs) {
-        uintptr_t sp = ExtReadU64(inst + off);
-        std::wstring n = ExtReadRobloxString(sp);
-        if (n.size() >= 2 && n.size() < 64) return n;
-    }
-    return L"";
-}
+
 
 static void ExtDumpStructStrings(uintptr_t inst, uintptr_t from, uintptr_t to) {
     for (uintptr_t off = from; off <= to; off += 8) {
@@ -1283,45 +1137,34 @@ static void ExtDumpStructStrings(uintptr_t inst, uintptr_t from, uintptr_t to) {
 
 static void ExtDumpChildren(uintptr_t inst, int maxN) {
     if (!ExtLooksLikeHeapPtr(inst)) return;
-
-    UILog(L"Struct strings (name hunt):");
-    ExtDumpStructStrings(inst, 0x0, 0xC0);
-
-    // Try children vector: begin/end pairs
-    const uintptr_t childOffs[] = {
-        0x78, 0x70, 0x80, 0x60, 0x68, 0x88, 0x90, 0x98, 0xA0, 0x48, 0x50, 0x58
-    };
-    for (uintptr_t coff : childOffs) {
-        uintptr_t begin = ExtReadU64(inst + coff);
-        uintptr_t end = ExtReadU64(inst + coff + 8);
-        if (!ExtLooksLikeHeapPtr(begin) || end <= begin) continue;
-        size_t bytes = (size_t)(end - begin);
-        if (bytes > 0x8000) continue;
-        // entry size 8 or 16
-        for (size_t stride : { (size_t)8, (size_t)16 }) {
-            size_t count = bytes / stride;
-            if (count == 0 || count > 256) continue;
-            int shown = 0;
-            for (size_t i = 0; i < count && shown < maxN; i++) {
-                uintptr_t child = ExtReadU64(begin + i * stride);
-                if (!ExtLooksLikeHeapPtr(child)) continue;
-                std::wstring name = ExtInstanceName(child);
-                if (name.empty()) {
-                    // try class-ish string
-                    uintptr_t cd = ExtReadU64(child + InstOff::ClassDescriptor);
-                    if (ExtLooksLikeHeapPtr(cd))
-                        name = ExtReadRobloxString(ExtReadU64(cd + InstOff::ClassNameInDesc));
-                }
-                if (name.empty()) continue;
-                if (shown == 0)
-                    LogFmt(L"Children @ +0x%X stride=%u count~%u", (unsigned)coff, (unsigned)stride, (unsigned)count);
-                LogFmt(L"  [%u] %s @0x%016llX", (unsigned)shown, name.c_str(), (unsigned long long)child);
-                shown++;
-            }
-            if (shown > 0) return;
+    uintptr_t begin = ExtReadU64(inst + ExtOff::ChildrenStart);
+    uintptr_t end = ExtReadU64(inst + ExtOff::ChildrenStart + ExtOff::ChildrenEnd);
+    LogFmt(L"Children begin=0x%016llX end=0x%016llX",
+           (unsigned long long)begin, (unsigned long long)end);
+    if (!ExtLooksLikeHeapPtr(begin) || end <= begin) {
+        UILog(L"Children walk: empty/invalid vector");
+        return;
+    }
+    size_t bytes = (size_t)(end - begin);
+    for (size_t stride : { (size_t)16, (size_t)8 }) {
+        size_t count = bytes / stride;
+        if (count == 0 || count > 512) continue;
+        int shown = 0;
+        for (size_t i = 0; i < count && shown < maxN; i++) {
+            uintptr_t child = ExtReadU64(begin + i * stride);
+            if (!ExtLooksLikeHeapPtr(child)) continue;
+            std::wstring name = ExtInstanceName(child);
+            if (name.empty()) name = L"?";
+            LogFmt(L"  [%u] %s @0x%016llX", (unsigned)shown, name.c_str(),
+                   (unsigned long long)child);
+            shown++;
+        }
+        if (shown) {
+            LogFmt(L"Children stride=%u shown=%u", (unsigned)stride, (unsigned)shown);
+            return;
         }
     }
-    UILog(L"Children walk: no list matched");
+    UILog(L"Children walk: no named children");
 }
 
 

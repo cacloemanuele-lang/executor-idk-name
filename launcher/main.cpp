@@ -1141,34 +1141,62 @@ static void ExtDumpStructStrings(uintptr_t inst, uintptr_t from, uintptr_t to) {
 
 static void ExtDumpChildren(uintptr_t inst, int maxN) {
     if (!ExtLooksLikeHeapPtr(inst)) return;
-    uintptr_t begin = ExtReadU64(inst + ExtOff::ChildrenStart);
-    uintptr_t end = ExtReadU64(inst + ExtOff::ChildrenStart + ExtOff::ChildrenEnd);
-    LogFmt(L"Children begin=0x%016llX end=0x%016llX",
-           (unsigned long long)begin, (unsigned long long)end);
-    if (!ExtLooksLikeHeapPtr(begin) || end <= begin) {
-        UILog(L"Children walk: empty/invalid vector");
-        return;
-    }
-    size_t bytes = (size_t)(end - begin);
-    for (size_t stride : { (size_t)16, (size_t)8 }) {
-        size_t count = bytes / stride;
-        if (count == 0 || count > 512) continue;
-        int shown = 0;
-        for (size_t i = 0; i < count && shown < maxN; i++) {
-            uintptr_t child = ExtReadU64(begin + i * stride);
-            if (!ExtLooksLikeHeapPtr(child)) continue;
-            std::wstring name = ExtInstanceName(child);
-            if (name.empty()) name = L"?";
-            LogFmt(L"  [%u] %s @0x%016llX", (unsigned)shown, name.c_str(),
-                   (unsigned long long)child);
-            shown++;
+
+    auto tryVector = [&](uintptr_t begin, uintptr_t end, const wchar_t* tag) -> bool {
+        if (!ExtLooksLikeHeapPtr(begin) || end <= begin) return false;
+        size_t bytes = (size_t)(end - begin);
+        if (bytes > 0x10000) return false;
+        for (size_t stride : { (size_t)16, (size_t)8 }) {
+            size_t count = bytes / stride;
+            if (count == 0 || count > 512) continue;
+            int shown = 0;
+            for (size_t i = 0; i < count && shown < maxN; i++) {
+                uintptr_t child = ExtReadU64(begin + i * stride);
+                if (!ExtLooksLikeHeapPtr(child)) continue;
+                std::wstring name = ExtInstanceName(child);
+                if (name.empty()) name = L"?";
+                if (shown == 0)
+                    LogFmt(L"Children %s stride=%u count~%u", tag, (unsigned)stride, (unsigned)count);
+                LogFmt(L"  [%u] %s @0x%016llX", (unsigned)shown, name.c_str(),
+                       (unsigned long long)child);
+                shown++;
+            }
+            if (shown > 0) return true;
         }
-        if (shown) {
-            LogFmt(L"Children stride=%u shown=%u", (unsigned)stride, (unsigned)shown);
-            return;
-        }
+        return false;
+    };
+
+    // Layout A: begin at +0x70, end at +0x78
+    uintptr_t b70 = ExtReadU64(inst + 0x70);
+    uintptr_t e78 = ExtReadU64(inst + 0x78);
+    LogFmt(L"vec A +0x70/+0x78 begin=0x%016llX end=0x%016llX",
+           (unsigned long long)b70, (unsigned long long)e78);
+    if (tryVector(b70, e78, L"A")) return;
+
+    // Layout B: container at +0x70 -> {begin, end}
+    if (ExtLooksLikeHeapPtr(b70)) {
+        uintptr_t b = ExtReadU64(b70);
+        uintptr_t e = ExtReadU64(b70 + 0x8);
+        LogFmt(L"vec B container begin=0x%016llX end=0x%016llX",
+               (unsigned long long)b, (unsigned long long)e);
+        if (tryVector(b, e, L"B")) return;
     }
-    UILog(L"Children walk: no named children");
+
+    // Layout C: begin +0x78 end +0x80
+    uintptr_t b78 = ExtReadU64(inst + 0x78);
+    uintptr_t e80 = ExtReadU64(inst + 0x80);
+    LogFmt(L"vec C +0x78/+0x80 begin=0x%016llX end=0x%016llX",
+           (unsigned long long)b78, (unsigned long long)e80);
+    if (tryVector(b78, e80, L"C")) return;
+
+    // Layout D: begin +0x68 end +0x70 (near NameContainer)
+    uintptr_t b68 = ExtReadU64(inst + 0x68);
+    uintptr_t e70 = ExtReadU64(inst + 0x70);
+    LogFmt(L"vec D +0x68/+0x70 begin=0x%016llX end=0x%016llX",
+           (unsigned long long)b68, (unsigned long long)e70);
+    if (tryVector(b68, e70, L"D")) return;
+
+    UILog(L"Children walk: no valid vector layout");
 }
 
 
@@ -1954,25 +1982,3 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"AstrixWorkspace";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    RegisterClassExW(&wc);
-
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int w = 1100, h = 700;
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix",
-        WS_OVERLAPPEDWINDOW,
-        (sw - w) / 2, (sh - h) / 2, w, h,
-        nullptr, nullptr, hi, nullptr);
-    if (!g_hwnd) return 1;
-
-    ShowWindow(g_hwnd, show);
-    Layout(g_hwnd);
-    UpdateWindow(g_hwnd);
-
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    return 0;
-}

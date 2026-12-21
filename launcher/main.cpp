@@ -83,7 +83,7 @@ static size_t    g_modSize = 0;
 static uintptr_t g_datamodel = 0;
 
 namespace ExtOff {
-    // version-c1f9d027352b4852 — rbxoffsets.com 2026-12-19
+    // version-c1f9d027352b4852 - rbxoffsets.com 2026-12-19
     constexpr uintptr_t FakeDataModelPointer = 0x940D350;
     constexpr uintptr_t RealDataModel        = 0x1F8;
     constexpr uintptr_t PlaceId              = 0x1A8;
@@ -1084,7 +1084,7 @@ static uintptr_t ExtTryDataModel() {
     LogFmt(L"[scan] FakeDM @ base+0x%X = 0x%016llX",
            (unsigned)ExtOff::FakeDataModelPointer, (unsigned long long)fake);
     if (!ExtLooksLikeHeapPtr(fake)) {
-        UILog(L"[scan] FakeDM null — join a place and wait for load");
+        UILog(L"[scan] FakeDM null - join a place and wait for load");
         return 0;
     }
 
@@ -1102,7 +1102,7 @@ static uintptr_t ExtTryDataModel() {
            (unsigned long long)place, (unsigned long long)gameId);
 
     if (place == 0 && gameId == 0)
-        UILog(L"[warn] PlaceId/GameId zero — may be menu DataModel, join a place");
+        UILog(L"[warn] PlaceId/GameId zero - may be menu DataModel, join a place");
 
     LogFmt(L"DataModel OK dm=0x%016llX", (unsigned long long)dm);
     return dm;
@@ -1110,7 +1110,7 @@ static uintptr_t ExtTryDataModel() {
 
 
 
-// Instance layout — version-f5a604 style + brute probe
+// Instance layout - version-f5a604 style + brute probe
 namespace InstOff {
     constexpr uintptr_t Name = 0xB0;          // often shared string*
     constexpr uintptr_t NameAlt = 0x48;
@@ -1172,10 +1172,10 @@ static void ExtDumpChildren(uintptr_t inst, int maxN) {
 }
 
 
-// External execute entry — bytecode pipeline hooks here later
+// External execute entry - bytecode pipeline hooks here later
 static bool ExternalExecute(const std::string& source) {
     if (!g_game || !g_datamodel) {
-        UILog(L"[err] No DataModel — Attach in a place first");
+        UILog(L"[err] No DataModel - Attach in a place first");
         return false;
     }
     LogFmt(L"ExternalExecute src=%u bytes dm=0x%016llX",
@@ -1824,9 +1824,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_NAV_EDITOR) { g_view = 0; Layout(hwnd); UIStatus(L"Editor"); return 0; }
         if (id == ID_NAV_CONSOLE) { g_view = 1; Layout(hwnd); UIStatus(L"Console"); return 0; }
         if (id == ID_NAV_THEME) { g_view = 2; Layout(hwnd); UIStatus(L"Theme"); return 0; }
-        if (id == ID_THEME_NIGHT) { ApplyTheme(0); UIStatus(L"Theme · Night"); return 0; }
-        if (id == ID_THEME_VIOLET) { ApplyTheme(1); UIStatus(L"Theme · Violet"); return 0; }
-        if (id == ID_THEME_OCEAN) { ApplyTheme(2); UIStatus(L"Theme · Ocean"); return 0; }
+        if (id == ID_THEME_NIGHT) { ApplyTheme(0); UIStatus(L"Theme - Night"); return 0; }
+        if (id == ID_THEME_VIOLET) { ApplyTheme(1); UIStatus(L"Theme - Violet"); return 0; }
+        if (id == ID_THEME_OCEAN) { ApplyTheme(2); UIStatus(L"Theme - Ocean"); return 0; }
         if (id == ID_ATTACH) {
             if (g_busy.exchange(true)) return 0;
             EnableWindow(g_btnAttach, FALSE);
@@ -1843,3 +1843,136 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::string script;
             script.reserve(w.size());
             for (wchar_t c : w) {
+                if (c == 0x0D) continue;
+                script.push_back(c < 128 ? (char)c : '?');
+            }
+            UILog(L"[info] Execute (external)...");
+            LogFmt(L"Script %u bytes", (unsigned)script.size());
+            if (g_datamodel)
+                LogFmt(L"DataModel 0x%016llX", (unsigned long long)g_datamodel);
+            else
+                UILog(L"[warn] DataModel unknown");
+
+            if (g_game && g_base) {
+                UILog(L"[info] External path active - no pipe");
+                bool ok = ExternalExecute(script);
+                UIStatus(ok ? L"Executed" : L"Execute incomplete");
+                return 0;
+            }
+
+            bool ok = PostScript(script);
+            UILog(ok ? L"[ok] Script sent (pipe)" : L"[err] Execute failed (no pipe)");
+            UIStatus(ok ? L"Executed" : L"Execute failed");
+            return 0;
+        }
+        break;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wp;
+        HWND ctrl = (HWND)lp;
+        SetBkMode(hdc, TRANSPARENT);
+        if (ctrl == g_pill && g_pillOk) SetTextColor(hdc, C_OK);
+        else if (ctrl == g_lblSide || ctrl == g_lblFolder || ctrl == g_status ||
+                 ctrl == g_lblThemeDesc || ctrl == g_lblThemeHint) SetTextColor(hdc, C_MUTED);
+        else SetTextColor(hdc, C_TEXT);
+        POINT pt{};
+        MapWindowPoints(ctrl, hwnd, &pt, 1);
+        if (pt.x < 196) return (LRESULT)g_brSide;
+        return (LRESULT)g_brBg;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = (HDC)wp;
+        SetTextColor(hdc, C_TEXT);
+        SetBkColor(hdc, C_EDIT);
+        return (LRESULT)g_brEdit;
+    }
+    case WM_ERASEBKGND: {
+        HDC hdc = (HDC)wp;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        // deep base
+        HBRUSH base = CreateSolidBrush(RGB(10, 8, 16));
+        FillRect(hdc, &rc, base);
+        DeleteObject(base);
+        // top bar
+        RECT top{ 0, 0, rc.right, 56 };
+        HBRUSH topBr = CreateSolidBrush(RGB(12, 10, 20));
+        FillRect(hdc, &top, topBr);
+        DeleteObject(topBr);
+        // sidebar
+        RECT side{ 0, 56, 200, rc.bottom - 28 };
+        HBRUSH sideBr = CreateSolidBrush(RGB(12, 9, 20));
+        FillRect(hdc, &side, sideBr);
+        DeleteObject(sideBr);
+        // subtle accent wash on home content
+        if (g_view == 3) {
+            RECT wash{ 200, 56, rc.right, rc.bottom - 28 };
+            HBRUSH wbr = CreateSolidBrush(RGB(14, 10, 24));
+            FillRect(hdc, &wash, wbr);
+            DeleteObject(wbr);
+        }
+        // separators
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(38, 32, 58));
+        HPEN old = (HPEN)SelectObject(hdc, pen);
+        MoveToEx(hdc, 0, 55, nullptr); LineTo(hdc, rc.right, 55);
+        MoveToEx(hdc, 199, 56, nullptr); LineTo(hdc, 199, rc.bottom - 28);
+        MoveToEx(hdc, 0, rc.bottom - 28, nullptr); LineTo(hdc, rc.right, rc.bottom - 28);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+        // top accent line
+        HPEN ap = CreatePen(PS_SOLID, 2, C_ACCENT);
+        old = (HPEN)SelectObject(hdc, ap);
+        MoveToEx(hdc, 0, 0, nullptr); LineTo(hdc, rc.right, 0);
+        SelectObject(hdc, old);
+        DeleteObject(ap);
+        return 1;
+    }
+    case WM_DESTROY:
+        if (g_font) DeleteObject(g_font);
+        if (g_fontBold) DeleteObject(g_fontBold);
+        if (g_fontMono) DeleteObject(g_fontMono);
+        if (g_fontSmall) DeleteObject(g_fontSmall);
+        if (g_brBg) DeleteObject(g_brBg);
+        if (g_brEdit) DeleteObject(g_brEdit);
+        if (g_brSide) DeleteObject(g_brSide);
+        if (g_brPanel) DeleteObject(g_brPanel);
+        if (g_brAccent) DeleteObject(g_brAccent);
+        if (g_brBtn) DeleteObject(g_brBtn);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
+    g_hInst = hi;
+    g_dllPath = ExtractDll();
+
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hi;
+    wc.lpszClassName = L"AstrixWorkspace";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassExW(&wc);
+
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int w = 1100, h = 700;
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Astrix",
+        WS_OVERLAPPEDWINDOW,
+        (sw - w) / 2, (sh - h) / 2, w, h,
+        nullptr, nullptr, hi, nullptr);
+    if (!g_hwnd) return 1;
+
+    ShowWindow(g_hwnd, show);
+    Layout(g_hwnd);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
